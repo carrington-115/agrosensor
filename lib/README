@@ -1,46 +1,62 @@
+Firmware modules. Each subdirectory is a self-contained PlatformIO library.
 
-This directory is intended for project specific (private) libraries.
-PlatformIO will compile them to static libraries and link into the executable file.
+  ModbusFrame/    CRC-16, frame build/verify              pure
+  SoilProbe/      Modbus decode + thin I/O wrapper        pure + guarded
+  Ph4in1/         line framing + field parse              pure + guarded
+  Calibration/    pH two-point fit, Nernst compensation   pure
+  Telemetry/      JSON payload construction               pure
 
-The source code of each library should be placed in a separate directory
-("lib/your_library_name/[Code]").
 
-For example, see the structure of the following example libraries `Foo` and `Bar`:
+THE RULE: parsers take a byte buffer, never a serial port.
+----------------------------------------------------------
+Every module with logic in it is a pure function over bytes or numbers. Code that
+touches hardware lives in a separate thin wrapper with no branching in it, wrapped
+in `#if defined(ARDUINO)` so it compiles to nothing on the host.
 
-|--lib
-|  |
-|  |--Bar
-|  |  |--docs
-|  |  |--examples
-|  |  |--src
-|  |     |- Bar.c
-|  |     |- Bar.h
-|  |  |- library.json (optional. for custom build options, etc) https://docs.platformio.org/page/librarymanager/config.html
-|  |
-|  |--Foo
-|  |  |- Foo.c
-|  |  |- Foo.h
-|  |
-|  |- README --> THIS FILE
-|
-|- platformio.ini
-|--src
-   |- main.c
+This is not style preference. It is the reason `pio test -e native` can exist.
+Protocol decoding is where this firmware is most likely to be wrong, and where
+being wrong is most dangerous, because a mis-decoded register still looks like a
+plausible number. It is also the most painful thing to debug on-target, where your
+instrumentation is a serial port you may have just handed to a sensor.
 
-Example contents of `src/main.c` using Foo and Bar:
-```
-#include <Foo.h>
-#include <Bar.h>
+Keeping decoding pure means a negative temperature, dry soil, a corrupt CRC, or a
+line split across two reads is all reproducible on your laptop in milliseconds,
+from a fixture, forever.
 
-int main (void)
-{
-  ...
-}
 
-```
+Conventions
+-----------
+* No module includes another module's header, with one deliberate exception:
+  SoilProbe -> ModbusFrame, which is real layering (Modbus framing sits beneath
+  the probe, not beside it).
 
-The PlatformIO Library Dependency Finder will find automatically dependent
-libraries by scanning project source files.
+* No global state. Ports are constructed in src/main.cpp and passed in.
 
-More information about PlatformIO Library Dependency Finder
-- https://docs.platformio.org/page/librarymanager/ldf.html
+* Telemetry knows nothing about the drivers. It takes a neutral Snapshot struct;
+  the mapping from soil::Reading and ph4in1::Reading lives visibly in main.cpp,
+  where hardware semantics meet the wire contract.
+
+* Failure is a typed enum, never a magic value. "No reading" and "wrong reading"
+  need completely different diagnostics, and -1 hides both.
+
+* Drivers take Stream&, not a concrete SoftwareSerial, so the wiring decision
+  stays in main.cpp and a HardwareSerial can be substituted on the bench.
+
+* Absent data is absent, never zero. A missing pH must not surface as 0.0 -- that
+  is a plausible acid reading nobody downstream could distinguish from a real one.
+
+
+Adding a module
+---------------
+Follow the order in docs/modules/README.md: interface, then fixtures, then failing
+tests, then implementation, then integrate. The point of that sequence is to fix
+the interface while it is still cheap to change, and to make the tests describe
+intent rather than restate the implementation.
+
+If a module is more than a sitting's work, it is two modules.
+
+
+See also
+--------
+  docs/modules/README.md     decomposition, per-module status and notes
+  test/README                what is tested on the host, and what deliberately is not

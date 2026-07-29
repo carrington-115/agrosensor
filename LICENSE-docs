@@ -1,0 +1,45 @@
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+
+Copyright (c) 2026 AgroSensor contributors
+
+The documentation in this repository is licensed under the Creative Commons
+Attribution 4.0 International License.
+
+  Human-readable summary:  https://creativecommons.org/licenses/by/4.0/
+  Full legal code:         https://creativecommons.org/licenses/by/4.0/legalcode
+
+You are free to share and adapt this material for any purpose, including
+commercially, provided you give appropriate credit, link to the licence, and
+indicate if changes were made.
+
+WHAT THIS COVERS
+----------------
+  docs/**            hardware notes, module documentation, integration contract
+  README.md          project overview
+  include/README     header directory notes
+  lib/README         module conventions
+  test/README        testing notes
+
+Files carry an SPDX marker where the format allows:
+
+  <!-- SPDX-License-Identifier: CC-BY-4.0 -->
+
+WHAT THIS DOES NOT COVER
+------------------------
+Firmware and source code are licensed under MIT — see LICENSE. Source files
+carry `// SPDX-License-Identifier: MIT`.
+
+WHY TWO LICENCES
+----------------
+Software licences are written for code and handle prose and diagrams poorly;
+CC BY 4.0 is designed for exactly this kind of material. Splitting by content
+type means each part is covered by a licence built for it, and the SPDX markers
+make the boundary machine-readable rather than a matter of interpretation.
+
+VENDOR MATERIAL
+---------------
+The hardware documents reproduce and analyse third-party datasheet content
+(Sensor Embedded's 4-in-1 board, and the 7-in-1 soil probe manual). Factual
+specifications — register maps, baud rates, electrical limits — are not
+copyrightable, but the vendors retain rights over their own documents. The
+analysis, tiering, and commentary here are original work under this licence.

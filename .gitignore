@@ -3,3 +3,11 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Credentials. The committed template is include/secrets.example.h.
+include/secrets.h
+
+# Captured serial logs from Phase B sniffing. Promote anything worth keeping
+# into test/fixtures/ as a named regression case instead of committing raw dumps.
+*.log
+capture-*.txt

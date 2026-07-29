@@ -1,0 +1,141 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+
+# Calibration
+
+Three separate concerns, with very different levels of achievable accuracy. The
+maths lives in [`lib/Calibration`](../../lib/Calibration/Calibration.h) and is
+covered by host-side tests.
+
+---
+
+## 1. Water pH — two-point calibration
+
+**What you need:** pH 4.01 and 7.00 buffer sachets, plus 10.01 for verification.
+Distilled water for rinsing.
+
+**Why:** glass electrodes drift. An uncalibrated electrode can be a full pH unit
+out, which is worse than useless for anything that drives a decision.
+
+### Procedure
+
+1. Rinse the electrode in distilled water. Blot, don't wipe — rubbing the glass
+   membrane damages it.
+2. Immerse in **pH 7.00** buffer. Wait for the reading to stabilise (tens of
+   seconds, not instantly). Record the raw value.
+3. Rinse. Immerse in **pH 4.01**. Wait, record.
+4. Feed both points to `calib::fitTwoPoint()` to get slope and offset.
+5. **Verify against pH 10.01** — a held-out check, not a fit input. Expect
+   **±0.1–0.3 pH**. Wider than that means a tired electrode or a bad fit.
+
+### Notes
+
+- `fitTwoPoint` returns `valid == false` if the two raw readings are identical or
+  nearly so. That means the probe never left the first solution, or it is dead.
+  Keep the previous calibration rather than adopting an invalid one — `apply()`
+  passes values through unchanged for an invalid fit, so the node degrades to
+  uncalibrated rather than to garbage.
+- Recalibrate roughly **every six months**, more often in dirty water.
+- **Store the electrode wet** — KCl storage solution or pH 4 buffer, never dry, or
+  the membrane degrades permanently.
+- Whether this corrects a raw value or post-corrects the board's own output
+  depends on the Phase B protocol findings.
+
+---
+
+## 2. Temperature compensation (automatic)
+
+The Nernst slope — about 59.16 mV per pH unit at 25 °C — is itself proportional to
+absolute temperature. A figure computed assuming 25 °C over-states the deviation
+from 7 in warm solution and under-states it in cold.
+
+`calib::compensate()` corrects this, pivoting on pH 7:
+
+```
+ph_true = 7 + (ph_reported - 7) × (assumedK / actualK)
+```
+
+Consequences worth knowing:
+
+- pH 7 is the isopotential point — zero millivolts — so temperature cannot move
+  it. This is a physical invariant and there is a test asserting it.
+- Warm solution pulls the corrected value **toward** 7; cold pushes it **away**.
+  At 40 °C a reported pH 4 becomes ≈4.14; at 5 °C it becomes ≈3.78.
+- The correction is symmetric about 7, so the alkaline side moves by the same
+  amount in the opposite direction.
+
+**⚠ Do not compensate twice.** If the 4-in-1 board already compensates internally,
+applying this again doubles the error rather than cancelling it. That is what
+`PH4IN1_SELF_COMPENSATES` guards, and it is
+[a Phase B question](ph-4in1-protocol.md#step-4--settle-the-compensation-question).
+
+---
+
+## 3. Soil NPK coefficients — the honest limits
+
+**The probe does not measure N, P or K.** It measures bulk conductivity and
+back-calculates all three with a linear fit. Out of the factory, the three values
+are one EC measurement wearing three scaling factors. See
+[`npk-7in1-probe.md`](npk-7in1-probe.md).
+
+So "calibrating NPK" means something different from calibrating pH: you are
+establishing the EC→nutrient correlation **for your specific soil**, and it cannot
+be done with a bench solution.
+
+### Workflow
+
+1. **Send soil samples to a lab.** There is no substitute. Take them from the same
+   spots and depths where the probe sits, at the same time as a probe reading.
+2. Record the probe's EC alongside each lab result.
+3. Derive a coefficient and offset per nutrient from those pairs. More sample
+   points across your actual range gives a more honest fit; two points at similar
+   EC gives you a line through noise.
+4. Write the coefficients to the probe's **IEEE-754 floating-point coefficient
+   registers** (the N/P/K registers at `0x0004`–`0x0006` are read/write, and
+   default to raw conductivity until you do).
+5. Set `Reading::npkEstimated` to `false` **only then** — it propagates into the
+   telemetry `quality` block, and flipping it prematurely tells every downstream
+   consumer these are lab-grade numbers.
+
+### Until you have done this
+
+- Treat N/P/K as **relative trend indicators** — same probe, same field, over
+  time. They are genuinely useful for comparing plots or spotting change.
+- Do not build fertiliser recommendations on the absolute mg/kg figures.
+- **Expect zeros in dry soil.** No moisture → no ion conduction → EC ≈ 0 → derived
+  NPK collapses to 0. That is correct behaviour; `Reading::likelyDry` distinguishes
+  it from a fault.
+
+### Also
+
+- Soil pH from this probe has a range of only **3–9** with ±0.3 accuracy. It is
+  indicative. `Reading::phInRange` flags values outside that window, and telemetry
+  omits them rather than publishing a number the consumer cannot evaluate.
+- The manual recommends recalibration roughly **monthly**, more often in difficult
+  soils.
+- Allow **up to 5 minutes** after insertion before trusting any reading
+  (`STABILISATION_MS`).
+
+---
+
+## 4. Light — not calibrated, and labelled as such
+
+The LDR gives a relative brightness value, not lux. Two honest options:
+
+- Publish the raw/relative value and label it plainly. This is what the firmware
+  currently does, and the driver comment says so explicitly.
+- Fit a rough curve against a phone light meter or a real lux meter, and document
+  the fit and its error.
+
+What you must not do is present an uncalibrated LDR reading as lux. The dashboard
+labels its `sunlight` column "lux", which is a mismatch recorded in
+[`../integration/dashboard-contract.md`](../integration/dashboard-contract.md).
+
+---
+
+## Persistence
+
+Calibration constants belong in LittleFS so they survive a reflash, loaded during
+`setup()`. `lib/Calibration` is deliberately pure — no filesystem — so the maths
+stays host-testable; the persistence layer is a separate concern and is **not yet
+implemented** (`phCalibration` is currently initialised to identity in
+`src/main.cpp`).
