@@ -1,11 +1,105 @@
+Host-side unit tests. No board required.
 
-This directory is intended for PlatformIO Test Runner and project tests.
+  pio test -e native                     all suites
+  pio test -e native -f test_soilprobe   one suite
+  pio test -e nodemcuv2                  on-target (none written yet)
+  pio check                              static analysis
 
-Unit Testing is a software testing method by which individual units of
-source code, sets of one or more MCU program modules together with associated
-control data, usage procedures, and operating procedures, are tested to
-determine whether they are fit for use. Unit testing finds problems early
-in the development cycle.
+Current: 109 test cases across 5 suites, all passing.
 
-More information about PlatformIO Unit Testing:
-- https://docs.platformio.org/en/latest/advanced/unit-testing/index.html
+
+Layout
+------
+  test_modbus/       21  CRC-16, frame build, response validation
+  test_soilprobe/    20  register decode, both vendor bugs, dry soil, pH range
+  test_calibration/  18  two-point fit, Nernst compensation, degenerate input
+  test_ph4in1/       34  line framing, format detection, labelled + CSV parsing
+  test_payload/      16  JSON construction, field omission, buffer safety
+  fixtures/              captured frames (see below)
+
+One test_*/ directory per module, one main() per suite. The native environment
+uses Unity.
+
+
+How this can run on a laptop at all
+-----------------------------------
+Every module with logic in it is a pure function over bytes or numbers. The
+hardware I/O wrappers (SoilProbePort, Ph4in1Port) are guarded with
+`#if defined(ARDUINO)` and compile to nothing here. See lib/README.
+
+
+The tests that matter most
+--------------------------
+Not all of these are equal. A few are load-bearing:
+
+* test_crc16_matches_vendor_documented_frame
+  The anchor for everything. The probe's manual documents the full request frame
+  01 03 00 00 00 07 04 08, so the CRC of the first six bytes must be 0x0804,
+  low byte first. That single assertion pins down both the polynomial and the byte
+  order, which is why every other test can safely build frames using crc16()
+  itself.
+
+* test_negative_temperature_is_sign_extended
+  REGRESSION. The vendor's own Arduino and Python samples read the temperature
+  register unsigned, so 0xFF9B (-10.1 C) becomes ~6549 C. If this fails, someone
+  reintroduced that bug.
+
+* test_corrupt_frame_yields_no_reading
+  REGRESSION. The vendor's Arduino sample never checks the CRC. RS485 in a wet
+  field picks up noise, and an unchecked frame occasionally yields a
+  plausible-looking wrong number -- worse than a detected error, because nothing
+  downstream can tell it is wrong.
+
+* test_dry_soil_zero_npk_is_valid_not_a_fault
+  DOMAIN FACT. No moisture means no ion conduction means EC ~ 0 means the
+  EC-derived NPK collapses to zero. That frame is CORRECT. Treating it as a
+  failure would make every node in dry soil raise a false alarm.
+
+* test_empty_snapshot_produces_valid_json
+  Pins down "readings":{} with no stray comma. Hand-rolled JSON almost always
+  breaks there first.
+
+
+What is deliberately NOT tested here
+------------------------------------
+This is a choice, not an oversight.
+
+  serial I/O        SoilProbePort::poll(), Ph4in1Port::pump()
+  WiFi and HTTP     Phase F
+  LittleFS          Phase F
+  timing            millis() scheduling in main.cpp
+
+These are thin wrappers with no branching logic in them, kept deliberately thin
+for exactly this reason. Mocking a Stream to assert that we called write() then
+read() would test the mock, not the firmware. They are covered by on-hardware
+verification instead -- see the plan's verification section and
+docs/hardware/wiring.md.
+
+The line is: if it makes a decision, it is testable and it is tested. If it only
+moves bytes between a peripheral and a tested function, it is not.
+
+
+fixtures/
+---------
+Real captured frames, named by scenario:
+
+  soil_good.bin       nominal 19-byte response
+  soil_negtemp.bin    temperature register 0xFF9B
+  soil_dry.bin        EC 0, NPK all zero
+  soil_badcrc.bin     valid structure, corrupt payload
+  ph4in1_*.txt        raw lines from the Phase B sniffer
+
+Currently the soil frames are constructed in-test rather than loaded from disk,
+because the register layout is fully documented. The ph4in1_* fixtures are the
+ones that must come from real hardware -- that board's format is undocumented,
+so Phase B capture is the only source of truth.
+
+WHEN YOU FIND A BUG ON HARDWARE: add the frame that triggered it here and write a
+test for it. That is how this corpus earns its keep over time, and it is the
+difference between fixing a bug and fixing it permanently.
+
+
+See also
+--------
+  docs/modules/README.md              module decomposition and status
+  docs/hardware/ph-4in1-protocol.md   Phase B capture procedure
