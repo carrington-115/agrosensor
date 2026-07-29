@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: MIT
+#
+# Automated code review on pull requests.
+#
+# REQUIRES A SECRET: add ANTHROPIC_API_KEY under
+# Settings -> Secrets and variables -> Actions.
+# Until then this workflow will appear on the repo and fail on the auth step.
+# Get a key at https://console.anthropic.com/
+#
+# The review prompt is deliberately project-specific. A generic reviewer flags
+# the same two non-bugs on every pull request touching lib/SoilProbe -- zero NPK
+# in dry soil, and npkEstimated always being true -- so both are ruled out up
+# front, along with the architectural rules that are easy to violate by accident.
+
+name: Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+jobs:
+  review:
+    name: Automated review
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the reviewer can see the diff against the base.
+          fetch-depth: 0
+
+      - name: Review pull request
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Review this pull request and post your findings as a PR review.
+
+            This is ESP8266 firmware for an agricultural sensor node. Read
+            docs/modules/README.md and lib/README before reviewing so the
+            architecture is clear.
+
+            PRIORITISE, in order:
+
+            1. Protocol decoding correctness in lib/ModbusFrame, lib/SoilProbe and
+               lib/Ph4in1. Sign handling, endianness, buffer bounds, off-by-one on
+               frame lengths, and any path where a malformed frame could yield a
+               reading instead of an error. A plausible wrong number is the worst
+               possible outcome here, because nothing downstream can detect it.
+
+            2. Embedded-specific hazards: blocking calls in loop() (the ESP8266
+               watchdog-resets if the SDK is starved), delay() in the main path,
+               millis() rollover comparisons that are not signed-difference based,
+               stack-allocated buffers that are too large, unbounded heap growth,
+               and reads past the end of a fixed array.
+
+            3. Violations of the project's architectural rules:
+               - Parsers must take a byte buffer, never a Stream or serial port.
+               - Hardware I/O belongs in files guarded by #if defined(ARDUINO),
+                 and must contain no branching logic.
+               - No cross-module includes except SoilProbe -> ModbusFrame.
+               - No global state; ports are constructed in main.cpp.
+               - Failure is a typed enum, never a magic value like -1.
+               - Absent data must be omitted, never emitted as zero.
+
+            4. Test coverage for new logic, and whether new tests assert a
+               requirement rather than restating the implementation.
+
+            DO NOT FLAG THESE -- they are correct, documented behaviour with tests
+            asserting them:
+
+            - Zero N/P/K when conductivity is zero. The probe derives NPK from
+              bulk EC, so dry soil legitimately reports zero. The reading is
+              VALID, not a fault. See docs/hardware/npk-7in1-probe.md.
+            - npkEstimated being unconditionally true. It stays true until
+              per-soil coefficients are written to the probe hardware.
+            - lib/Ph4in1's CSV column order being a guess. That is deliberate and
+              documented, pending hardware protocol capture.
+            - snprintf rather than a JSON library in lib/Telemetry. A deliberate
+              memory tradeoff, explained in Payload.h.
+
+            Be concrete: name the file and line, and give a specific failure
+            scenario with inputs. Do not restate what the code does. If you find
+            nothing substantive, say so plainly rather than manufacturing
+            filler comments.
+          claude_args: '--max-turns 25'
