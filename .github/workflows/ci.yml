@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: MIT
+#
+# Build and test on every push and pull request.
+#
+# Runs the host-side suite first: it needs no hardware, takes seconds, and covers
+# the parsing and maths where this firmware is most likely to be wrong. The
+# firmware builds follow — they catch what the native environment cannot, since
+# the Arduino-guarded I/O layers compile to nothing on the host.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Host tests + firmware builds
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # The ESP8266 toolchain is a large download; caching keeps CI to well under
+      # a minute after the first run.
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      # 109 cases across 5 suites. No board attached.
+      - name: Host-side unit tests
+        run: pio test -e native
+
+      - name: Build firmware (nodemcuv2)
+        run: pio run -e nodemcuv2
+
+      - name: Build Phase B sniffer
+        run: pio run -e sniffer
+
+      - name: Report firmware size
+        run: pio run -e nodemcuv2 -t size | tail -25
+
+  static-analysis:
+    name: Static analysis
+    runs-on: ubuntu-latest
+    # Advisory only. cppcheck on embedded code produces a fair amount of noise
+    # about intentional patterns, so this reports without gating merges.
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-check-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: pio-check-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Run pio check
+        run: pio check -e nodemcuv2 --skip-packages --fail-on-defect high
