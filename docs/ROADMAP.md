@@ -105,5 +105,5 @@ regardless of how Phase B lands.
 | X1 | **Footprint after Phase F: RAM 40.9%, Flash 38.8%** (was 37.1% / 26.9% before WiFi, HTTPClient and LittleFS) | Flash is comfortable. Watch *free heap* at runtime — `[diag]` logs it every cycle — because TLS will eventually want ~16–22 KB of headroom on top |
 | X2 | `test/fixtures/` is documented in `test/README` but does not exist | Soil frames are constructed in-test instead. Either add the fixtures or correct the README |
 | X3 | `docs/modules/SoilProbe.md`, `ModbusFrame.md`, `Calibration.md`, `Ph4in1.md` are referenced from module headers but do not exist | `docs/modules/README.md` covers the same ground; either write them or repoint the references |
-| X4 | `.github/workflows/code-review.yml` needs `ANTHROPIC_API_KEY` in repo secrets | Until then it fails on the auth step |
+| X4 | `.github/workflows/code-review.yml` runs with `--max-turns 25`, which a large PR exhausts before the agent posts its findings | The check then fails with `error_max_turns` — a budget exhaustion, not a defect. Raise the ceiling or split large changes across PRs |
 | X5 | `EspSoftwareSerial` is LGPL-2.1+ and statically linked | `THIRD-PARTY.md` has the checklist; it is unmet for distributing prebuilt binaries |
