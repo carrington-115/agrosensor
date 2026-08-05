@@ -15,6 +15,7 @@ AgroSmart backend.
 | Know what the node publishes | [`integration/dashboard-contract.md`](integration/dashboard-contract.md) |
 | Get trustworthy numbers out of it | [`hardware/calibration.md`](hardware/calibration.md) |
 | Unblock the 4-in-1 board | [`hardware/ph-4in1-protocol.md`](hardware/ph-4in1-protocol.md) |
+| Know what is finished and what is not | [`ROADMAP.md`](ROADMAP.md) |
 
 ## Hardware
 
@@ -62,12 +63,16 @@ tested; its field layout is provisional until Phase B. See
 |---|---|
 | A — Toolchain | ✅ Arduino framework, both envs build clean |
 | B — 4-in-1 protocol | ⬜ **Blocked on hardware.** Sniffer ready: `pio run -e sniffer -t upload` |
-| C — Modbus soil probe | ✅ Implemented and tested; needs on-hardware cross-check |
-| D — Calibration | ✅ Maths implemented and tested; LittleFS persistence pending |
+| C — Modbus soil probe | 🟡 Read + write paths implemented and tested; **needs on-hardware cross-check** |
+| D — Calibration | 🟡 pH and EC→nutrient maths tested, persisted to LittleFS; no on-node entry path |
 | E — Integration | ✅ Both sensors sampled, payload built and logged |
-| F — Network delivery | ⬜ WiFi, NTP, store-and-forward, HTTP POST, OTA |
+| F — Network delivery | 🟡 WiFi, NTP, HTTP uplink and store-and-forward working against a mock; **TLS and OTA outstanding** |
 
-109 host-side tests passing (`pio test -e native`).
+[**`ROADMAP.md`**](ROADMAP.md) is the detail behind these rows — what is built,
+what is not, and what each gap costs. ✅ there means "covered by host tests", not
+"confirmed against hardware"; that distinction is tracked separately.
+
+Host-side tests: `pio test -e native`.
 
 ## Documentation licence
 

@@ -204,6 +204,194 @@ void test_error_name_never_null(void) {
     TEST_ASSERT_NOT_NULL(modbus::errorName(static_cast<modbus::Error>(99)));
 }
 
+// ---------------------------------------------------------------------------
+// findResponse — resync past leading bytes
+// ---------------------------------------------------------------------------
+
+void test_find_response_locates_clean_frame_at_zero(void) {
+    uint8_t f[19];
+    buildResponse(f, kSampleRegs);
+    TEST_ASSERT_EQUAL_size_t(0, modbus::findResponse(f, sizeof(f), 0x01, 7));
+}
+
+void test_find_response_skips_leading_echo(void) {
+    uint8_t buf[27] = {0};
+    modbus::buildReadRequest(buf, sizeof(buf), 0x01, 0x0000, 7);
+    buildResponse(buf + 8, kSampleRegs);
+    TEST_ASSERT_EQUAL_size_t(8, modbus::findResponse(buf, sizeof(buf), 0x01, 7));
+}
+
+void test_find_response_reports_not_found_when_absent(void) {
+    uint8_t buf[27] = {0};
+    modbus::buildReadRequest(buf, sizeof(buf), 0x01, 0x0000, 7);
+    TEST_ASSERT_EQUAL_size_t(modbus::kNotFound, modbus::findResponse(buf, sizeof(buf), 0x01, 7));
+}
+
+void test_find_response_rejects_buffer_shorter_than_a_frame(void) {
+    uint8_t f[19];
+    buildResponse(f, kSampleRegs);
+    TEST_ASSERT_EQUAL_size_t(modbus::kNotFound, modbus::findResponse(f, 18, 0x01, 7));
+}
+
+void test_find_response_does_not_match_corrupt_frame(void) {
+    // A window is only accepted if its CRC verifies. Without that, a scan would
+    // happily lock onto noise that merely starts with the right address byte.
+    uint8_t f[19];
+    buildResponse(f, kSampleRegs);
+    f[7] ^= 0x01;
+    TEST_ASSERT_EQUAL_size_t(modbus::kNotFound, modbus::findResponse(f, sizeof(f), 0x01, 7));
+}
+
+void test_find_response_ignores_frame_from_wrong_slave(void) {
+    uint8_t buf[27] = {0};
+    buildResponse(buf + 8, kSampleRegs, 0x02);
+    TEST_ASSERT_EQUAL_size_t(modbus::kNotFound, modbus::findResponse(buf, sizeof(buf), 0x01, 7));
+    TEST_ASSERT_EQUAL_size_t(8, modbus::findResponse(buf, sizeof(buf), 0x02, 7));
+}
+
+void test_find_response_null_buffer_does_not_crash(void) {
+    TEST_ASSERT_EQUAL_size_t(modbus::kNotFound, modbus::findResponse(nullptr, 19, 0x01, 7));
+}
+
+// ---------------------------------------------------------------------------
+// Writing registers (function 0x10)
+// ---------------------------------------------------------------------------
+
+void test_build_write_multiple_exact_bytes(void) {
+    const uint16_t regs[2] = {0x1234, 0x5678};
+    uint8_t out[modbus::writeRequestLen(2)] = {0};
+    const size_t n = modbus::buildWriteMultiple(out, sizeof(out), 0x01, 0x0016, regs, 2);
+
+    TEST_ASSERT_EQUAL_size_t(13, n); // 9 + 2*2
+    TEST_ASSERT_EQUAL_HEX8(0x01, out[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x10, out[1]);
+    TEST_ASSERT_EQUAL_HEX8(0x00, out[2]); // start register, big-endian
+    TEST_ASSERT_EQUAL_HEX8(0x16, out[3]);
+    TEST_ASSERT_EQUAL_HEX8(0x00, out[4]); // register count
+    TEST_ASSERT_EQUAL_HEX8(0x02, out[5]);
+    TEST_ASSERT_EQUAL_HEX8(0x04, out[6]); // byte count = 2 * count
+    TEST_ASSERT_EQUAL_HEX8(0x12, out[7]);
+    TEST_ASSERT_EQUAL_HEX8(0x34, out[8]);
+    TEST_ASSERT_EQUAL_HEX8(0x56, out[9]);
+    TEST_ASSERT_EQUAL_HEX8(0x78, out[10]);
+}
+
+void test_build_write_multiple_crc_is_low_byte_first(void) {
+    const uint16_t regs[1] = {0xABCD};
+    uint8_t out[modbus::writeRequestLen(1)] = {0};
+    const size_t n = modbus::buildWriteMultiple(out, sizeof(out), 0x01, 0x0000, regs, 1);
+
+    const uint16_t crc = modbus::crc16(out, n - 2);
+    TEST_ASSERT_EQUAL_HEX8(static_cast<uint8_t>(crc & 0xFF), out[n - 2]);
+    TEST_ASSERT_EQUAL_HEX8(static_cast<uint8_t>(crc >> 8), out[n - 1]);
+}
+
+void test_build_write_multiple_rejects_bad_arguments(void) {
+    const uint16_t regs[1] = {0};
+    uint8_t out[32] = {0};
+    TEST_ASSERT_EQUAL_size_t(0, modbus::buildWriteMultiple(nullptr, 32, 1, 0, regs, 1));
+    TEST_ASSERT_EQUAL_size_t(0, modbus::buildWriteMultiple(out, 32, 1, 0, nullptr, 1));
+    TEST_ASSERT_EQUAL_size_t(0, modbus::buildWriteMultiple(out, 32, 1, 0, regs, 0));
+    TEST_ASSERT_EQUAL_size_t(0, modbus::buildWriteMultiple(out, 5, 1, 0, regs, 1)); // too small
+}
+
+namespace {
+
+/// Builds the 8-byte acknowledgement a conforming slave returns.
+void buildWriteAck(uint8_t* out, uint8_t addr, uint16_t reg, uint16_t count) {
+    out[0] = addr;
+    out[1] = 0x10;
+    out[2] = static_cast<uint8_t>(reg >> 8);
+    out[3] = static_cast<uint8_t>(reg & 0xFF);
+    out[4] = static_cast<uint8_t>(count >> 8);
+    out[5] = static_cast<uint8_t>(count & 0xFF);
+    finalize(out, 8);
+}
+
+} // namespace
+
+void test_verify_write_accepts_matching_ack(void) {
+    uint8_t f[8];
+    buildWriteAck(f, 0x01, 0x0016, 6);
+    TEST_ASSERT_EQUAL(modbus::Error::None,
+                      modbus::verifyWriteResponse(f, sizeof(f), 0x01, 0x0016, 6));
+}
+
+void test_verify_write_rejects_a_write_that_landed_elsewhere(void) {
+    // The whole reason the echoed register is checked. A coefficient written to
+    // the wrong address on a probe with read/write registers is silent and
+    // permanent, so a mismatched echo must never read as success.
+    uint8_t f[8];
+    buildWriteAck(f, 0x01, 0x0020, 6); // slave acted on a different register
+    TEST_ASSERT_NOT_EQUAL(modbus::Error::None,
+                          modbus::verifyWriteResponse(f, sizeof(f), 0x01, 0x0016, 6));
+}
+
+void test_verify_write_rejects_wrong_count(void) {
+    uint8_t f[8];
+    buildWriteAck(f, 0x01, 0x0016, 4); // wrote fewer registers than we sent
+    TEST_ASSERT_NOT_EQUAL(modbus::Error::None,
+                          modbus::verifyWriteResponse(f, sizeof(f), 0x01, 0x0016, 6));
+}
+
+void test_verify_write_rejects_bad_crc(void) {
+    uint8_t f[8];
+    buildWriteAck(f, 0x01, 0x0016, 6);
+    f[3] ^= 0xFF;
+    TEST_ASSERT_EQUAL(modbus::Error::CrcMismatch,
+                      modbus::verifyWriteResponse(f, sizeof(f), 0x01, 0x0016, 6));
+}
+
+void test_verify_write_reports_exception_not_length_error(void) {
+    // An exception frame is 5 bytes. Checking length first would report a
+    // confusing LengthMismatch for a perfectly well-formed refusal.
+    uint8_t f[5];
+    f[0] = 0x01;
+    f[1] = 0x10 | 0x80;
+    f[2] = 0x02; // illegal data address
+    finalize(f, 5);
+    TEST_ASSERT_EQUAL(modbus::Error::Exception,
+                      modbus::verifyWriteResponse(f, sizeof(f), 0x01, 0x0016, 6));
+}
+
+void test_verify_write_rejects_wrong_function(void) {
+    uint8_t f[8];
+    buildWriteAck(f, 0x01, 0x0016, 6);
+    f[1] = 0x03;
+    finalize(f, 8);
+    TEST_ASSERT_EQUAL(modbus::Error::FunctionMismatch,
+                      modbus::verifyWriteResponse(f, sizeof(f), 0x01, 0x0016, 6));
+}
+
+// ---------------------------------------------------------------------------
+// IEEE-754 register packing
+// ---------------------------------------------------------------------------
+
+void test_float_register_round_trip(void) {
+    const float values[] = {0.0f, 1.0f, -1.0f, 0.5f, 1.5f, 123.456f, -0.001f, 1e6f};
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+        uint16_t hi = 0, lo = 0;
+        modbus::floatToRegisters(values[i], &hi, &lo);
+        TEST_ASSERT_EQUAL_FLOAT(values[i], modbus::registersToFloat(hi, lo));
+    }
+}
+
+void test_float_packs_high_word_first(void) {
+    // 1.0f is 0x3F800000. High word first means 0x3F80 then 0x0000 — a swapped
+    // pair decodes to 4.6e-41, which is well-formed and absurd. This assertion
+    // is what pins the word order down.
+    uint16_t hi = 0, lo = 0;
+    modbus::floatToRegisters(1.0f, &hi, &lo);
+    TEST_ASSERT_EQUAL_HEX16(0x3F80, hi);
+    TEST_ASSERT_EQUAL_HEX16(0x0000, lo);
+}
+
+void test_float_to_registers_null_does_not_crash(void) {
+    uint16_t hi = 0;
+    modbus::floatToRegisters(1.0f, &hi, nullptr);
+    modbus::floatToRegisters(1.0f, nullptr, &hi);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
 
@@ -227,6 +415,28 @@ int main(int, char**) {
     RUN_TEST(test_verify_rejects_byte_count_mismatch);
     RUN_TEST(test_verify_reports_exception_not_length_error);
     RUN_TEST(test_verify_corrupt_exception_reports_crc_not_exception);
+
+    RUN_TEST(test_find_response_locates_clean_frame_at_zero);
+    RUN_TEST(test_find_response_skips_leading_echo);
+    RUN_TEST(test_find_response_reports_not_found_when_absent);
+    RUN_TEST(test_find_response_rejects_buffer_shorter_than_a_frame);
+    RUN_TEST(test_find_response_does_not_match_corrupt_frame);
+    RUN_TEST(test_find_response_ignores_frame_from_wrong_slave);
+    RUN_TEST(test_find_response_null_buffer_does_not_crash);
+
+    RUN_TEST(test_build_write_multiple_exact_bytes);
+    RUN_TEST(test_build_write_multiple_crc_is_low_byte_first);
+    RUN_TEST(test_build_write_multiple_rejects_bad_arguments);
+    RUN_TEST(test_verify_write_accepts_matching_ack);
+    RUN_TEST(test_verify_write_rejects_a_write_that_landed_elsewhere);
+    RUN_TEST(test_verify_write_rejects_wrong_count);
+    RUN_TEST(test_verify_write_rejects_bad_crc);
+    RUN_TEST(test_verify_write_reports_exception_not_length_error);
+    RUN_TEST(test_verify_write_rejects_wrong_function);
+
+    RUN_TEST(test_float_register_round_trip);
+    RUN_TEST(test_float_packs_high_word_first);
+    RUN_TEST(test_float_to_registers_null_does_not_crash);
 
     RUN_TEST(test_register_u16_reads_big_endian);
     RUN_TEST(test_register_i16_sign_extends);

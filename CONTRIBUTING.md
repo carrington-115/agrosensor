@@ -6,7 +6,7 @@
 
 ```bash
 pio pkg install
-pio test -e native        # 109 tests, ~14s, no board required
+pio test -e native        # 194 tests, ~20s, no board required
 pio run -e nodemcuv2      # build firmware
 ```
 

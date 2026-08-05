@@ -32,12 +32,32 @@ class Port {
     /// the bench. Taking Stream rather than a concrete type means the wiring
     /// decision lives in main.cpp, not in the driver.
     ///
-    /// No DE/RE pin: the supplied RS485<->TTL converter does automatic
-    /// direction control. If you ever swap in a bare MAX485 breakout, direction
-    /// handling has to be added here — and flipping it before the last byte
-    /// clears the shift register will silently truncate the request.
+    /// No DE/RE pin: the RS485<->TTL converter is an auto-flow-control module
+    /// that senses the TX line and flips the bus itself.
+    ///
+    /// This is a decision, not an accident. An HW-097 (bare MAX485 breakout,
+    /// DE/RE brought out) was tried first and rejected — direction handling
+    /// would have to live here, and flipping it before the last byte clears
+    /// the shift register silently truncates the request. Reintroducing a bare
+    /// MAX485 reintroduces that bug; prefer a MAX3485 (3.3V native) if you
+    /// ever must.
     explicit Port(Stream& stream, uint8_t address = kDefaultAddress)
         : stream_(stream), address_(address) {}
+
+    /// Writes per-soil NPK coefficients into the probe.
+    ///
+    /// ⚠ Two warnings, both load-bearing:
+    ///
+    ///   1. kNpkCoefficientRegister is UNVERIFIED. Confirm it against the real
+    ///      device before calling this. The probe's N/P/K registers are
+    ///      read/write, so a misplaced write is silent and not undoable.
+    ///   2. This is an ALTERNATIVE to the host-side fit in lib/Calibration, not
+    ///      an addition to it. Applying both scales the correlation twice.
+    ///
+    /// Nothing in the sampling loop calls this — it is a deliberate,
+    /// operator-driven action. Returns the typed reason on failure.
+    modbus::Error writeCoefficients(float nitrogen, float phosphorus, float potassium,
+                                    uint32_t timeoutMs = kDefaultTimeoutMs);
 
     /// Sends one read request and decodes the reply.
     ///

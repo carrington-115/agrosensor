@@ -43,10 +43,21 @@
 #define PIN_PH4IN1_TX D6 // GPIO12, drives the board's RX
 
 // 7-in-1 soil probe via RS485<->TTL converter — Modbus RTU, 4800 baud.
-// The supplied converter does automatic direction control, so there is no
-// DE/RE pin to manage. Substituting a bare MAX485 brings that back.
+//
+// The converter is an AUTO-FLOW-CONTROL RS485<->TTL module: 5V, and only
+// VCC/GND/TXD/RXD on the MCU side. It senses the TX line and flips the bus
+// itself, so there is no DE/RE pin to manage and no GPIO spent on one.
+//
+// An HW-097 (bare MAX485 breakout) was tried first and rejected: 5V-only logic
+// with DE/RE brought out, which means the firmware has to drive direction and
+// release it on exactly the right byte. Flipping before the last byte clears
+// the shift register truncates the request silently. See
+// docs/hardware/npk-7in1-probe.md for the full decision.
+//
+// Being a 5V part, its TXD still needs the divider into D7 — that requirement
+// did not go away with the DE/RE pin.
 #define PIN_SOIL_RX D7 // GPIO13, receives the converter's TX (via divider)
-#define PIN_SOIL_TX D1 // GPIO5, drives the converter's RX
+#define PIN_SOIL_TX D1 // GPIO5, drives the converter's RX (3V3 direct, no divider)
 
 // Water-level trace power gate. The interleaved-trace sensor electrolyses and
 // corrodes under continuous bias, so it is powered only while sampling.
@@ -103,6 +114,60 @@
 // ~16-22 KB of heap per TLS handshake on top of WiFi and JSON, so prove the
 // payload before adding that pressure. The endpoint does not exist yet —
 // app/agro-app-backend/ is empty. See docs/integration/dashboard-contract.md.
+//
+// Run tools/mock-ingest.py on your laptop and point this at it.
 #define AGRO_INGEST_URL "http://192.168.1.100:8080/api/ingest"
+
+// How long to wait for the ingest endpoint to answer. Shorter than the sampling
+// interval by a wide margin: a publish that outlasts a sample cycle would push
+// the scheduler around, and store-and-forward makes giving up cheap.
+#define PUBLISH_TIMEOUT_MS 5000UL
+
+// ---------------------------------------------------------------------------
+// WiFi (Phase F)
+// ---------------------------------------------------------------------------
+
+// Captive-portal SSID raised when no credentials are stored.
+#define AGRO_PORTAL_SSID "AgroSensor-Setup"
+
+// How long the portal stays up before the node gives up and gets on with it.
+//
+// This timeout is the difference between a node that is merely unprovisioned
+// and one that is bricked in a field. Without it, WiFiManager blocks in
+// autoConnect() forever and the sensors are never read at all. With it, an
+// unprovisioned node samples and spools exactly as an offline one does.
+#define AGRO_PORTAL_TIMEOUT_S 180
+
+// How often to nudge a dropped association. The SDK auto-reconnects on its own;
+// this is the backstop for the cases where it has given up.
+#define WIFI_RETRY_INTERVAL_MS 30000UL
+
+// UTC. Timezone handling belongs to the consumer — the payload carries epoch
+// seconds and nothing else, so there is no local time for the node to get wrong.
+#define NTP_SERVER_PRIMARY "pool.ntp.org"
+#define NTP_SERVER_SECONDARY "time.nist.gov"
+
+// ---------------------------------------------------------------------------
+// Store-and-forward spool (Phase F)
+// ---------------------------------------------------------------------------
+
+// One LittleFS record per buffered reading. Sized to hold a full telemetry
+// document (telemetry::kMaxJsonLen) plus its 2-byte length prefix.
+#define SPOOL_SLOT_BYTES 514
+
+// One hour of readings at the 1-minute cadence, ~30 KB of flash. When it fills,
+// the OLDEST entry is overwritten: a field node must not stop recording the
+// present in order to preserve the past. Overwrites are counted and logged.
+#define SPOOL_SLOTS 60
+
+// How many backlogged readings to send per cycle, on top of the fresh one.
+// Bounded so clearing an hour-long backlog cannot monopolise loop() and starve
+// the sensors or the WiFi stack.
+#define SPOOL_DRAIN_PER_CYCLE 4
+
+// Retry backoff bounds after a failed publish. The cap sits below the sampling
+// interval so a recovered link is noticed within one cycle.
+#define BACKOFF_MIN_MS 2000UL
+#define BACKOFF_MAX_MS 45000UL
 
 #endif // AGROSENSOR_CONFIG_H

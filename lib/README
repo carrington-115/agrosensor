@@ -1,10 +1,13 @@
 Firmware modules. Each subdirectory is a self-contained PlatformIO library.
 
-  ModbusFrame/    CRC-16, frame build/verify              pure
+  ModbusFrame/    CRC-16, frame build/verify, resync      pure
   SoilProbe/      Modbus decode + thin I/O wrapper        pure + guarded
   Ph4in1/         line framing + field parse              pure + guarded
-  Calibration/    pH two-point fit, Nernst compensation   pure
+  Calibration/    pH fit, EC->nutrient fit, persistence   pure + guarded
   Telemetry/      JSON payload construction               pure
+  Net/            failure classification, backoff, the    pure + guarded
+                  Uplink interface, WiFi/NTP/HTTP
+  Queue/          store-and-forward ring + LittleFS       pure + guarded
 
 
 THE RULE: parsers take a byte buffer, never a serial port.
@@ -28,7 +31,11 @@ Conventions
 -----------
 * No module includes another module's header, with one deliberate exception:
   SoilProbe -> ModbusFrame, which is real layering (Modbus framing sits beneath
-  the probe, not beside it).
+  the probe, not beside it). Headers within a module -- HttpUplink -> NetTypes,
+  SpoolStore -> RingIndex -- are not cross-module includes.
+
+* The transport sits behind net::Uplink. main.cpp holds the interface and never
+  names HTTP, so TLS or MQTT later is a sibling class and one changed line.
 
 * No global state. Ports are constructed in src/main.cpp and passed in.
 

@@ -6,7 +6,8 @@ Industrial 5-pin soil probe. 316L stainless pins, 68 mm, ABS + epoxy sealed to
 IP68, 2 m cable, 4.5–30 V DC supply.
 
 **Interface:** RS485, Modbus RTU, **4800 baud**, 8N1, default slave address
-`0x01`. Ships with an RS485↔TTL converter with automatic direction control.
+`0x01`. Driven through an **auto-flow-control RS485↔TTL converter** (5 V, no
+DE/RE pin) — see [converter selection](#converter-selection).
 
 Note the baud rate. The [4-in-1 board](ph-4in1-module.md) runs at **9600**;
 getting these the wrong way round is the most common cause of a silent sensor.
@@ -121,13 +122,10 @@ so replies don't collide.
 
 - **⚠ Watch polarity** on both power and the A/B differential pair. The manual
   explicitly warns that wrong wiring can **destroy the device**.
-- Use the supplied RS485↔TTL converter — it has automatic direction control, so
-  there is no DE/RE pin to manage. That removes the classic Modbus bug where
-  flipping direction before the last byte clears the shift register silently
-  truncates the request. Substituting a bare MAX485 brings it back; prefer a
-  **MAX3485** (3.3 V native) if you must.
-- Verify the converter's logic level. Many are 5 V, and the ESP8266 is **not** 5 V
-  tolerant — see [`wiring.md`](wiring.md).
+- Use an **auto-flow-control RS485↔TTL converter** — see
+  [converter selection](#converter-selection) below for why.
+- The converter is a **5 V** part. The ESP8266 is **not** 5 V tolerant, so its
+  TXD still needs a divider into D7 — see [`wiring.md`](wiring.md).
 - Insert the pins **fully** into the soil. Don't force them into stony or hard
   ground, and never pull the probe out by the cable.
 - Allow **up to 5 minutes** stabilisation after insertion. Readings inside that
@@ -136,6 +134,39 @@ so replies don't collide.
 - Per-reading response time is under a second.
 - The manual recommends recalibration roughly **monthly**, more often in
   difficult soils.
+
+### Converter selection
+
+The probe speaks RS485; the ESP8266 speaks TTL UART. Something has to sit
+between them, and the choice of *what* is the one hardware decision that reaches
+into the firmware.
+
+**Rejected: HW-097.** A bare MAX485 breakout — the cheap, ubiquitous one. Two
+problems, both structural rather than bad luck:
+
+- **DE/RE is brought out**, so the firmware owns bus direction. Assert before
+  transmitting, release after — but "after" means after the last byte has left
+  the shift register, not after `write()` returns. Release early and the request
+  is truncated on the wire while the code sees a clean send. The failure looks
+  exactly like a wiring fault, and it is intermittent.
+- **5 V-only logic**, with no 3.3 V variant of the same board.
+
+**Chosen: an auto-flow-control RS485↔TTL module.** VCC/GND/TXD/RXD on the MCU
+side and nothing else; the module senses the TX line and keys the bus itself.
+This buys three things: the truncation bug cannot occur, no GPIO is spent (the
+pin map has none to spare), and the `#if defined(ARDUINO)` I/O layer stays free
+of the branching logic the project's architecture rules forbid there.
+
+What it does **not** buy: level shifting. It is still a 5 V part, so the divider
+on its TXD → D7 stays.
+
+One behaviour to be aware of at bring-up: some auto-flow modules present the
+transmitted bytes back on their own RX. `soil::decode()` resyncs past a leading
+echo via `modbus::findResponse()`, so this is handled rather than fatal — but it
+is worth knowing that it is a *converter* behaviour and not a bus fault.
+
+> Record the exact silkscreen marking of the module in use here once it is in
+> hand, so this section names a specific part rather than a class of part.
 
 ---
 
@@ -287,13 +318,15 @@ measurement.
 
 | Finding | Consequence in code |
 |---|---|
-| NPK derived from EC | `Reading::npkEstimated`, always true until coefficients written; surfaces in the payload's `quality` block |
+| NPK derived from EC | `Reading::npkEstimated`; the payload's flag is derived from whether lab fits are loaded, and surfaces in the `quality` block |
+| Coefficient registers are read/write | `modbus` function `0x10` + `soil::Port::writeCoefficients()`, with the register address flagged unverified |
 | Dry soil zeroes NPK | `Reading::likelyDry`; explicit test that such a frame is **valid**, not a fault |
 | Temperature is signed | `modbus::registerI16`, with a named regression test |
 | CRC unchecked in vendor code | Mandatory verification; corrupt frames yield no reading |
 | pH range only 3–9 | `Reading::phInRange`; out-of-range pH is omitted from telemetry |
 | Salinity register "reference only" | Derived from EC instead |
 | 4800 baud, not 9600 | `soil::kBaud`, called out in `config.h` and `main.cpp` |
-| Auto-direction converter | No DE/RE pin; noted in `SoilProbePort.h` in case a MAX485 is substituted |
+| Auto-direction converter (HW-097 rejected) | No DE/RE pin and no GPIO spent; `SoilProbePort.h` records the decision |
+| Converters may echo the request | `modbus::findResponse` resyncs `soil::decode()` past a leading echo |
 | 5-minute settling | `STABILISATION_MS`, flagged not discarded |
 | ~1 s response | `SOIL_TIMEOUT_MS` |

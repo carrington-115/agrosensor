@@ -232,6 +232,129 @@ void test_ph_at_range_boundaries_is_accepted(void) {
     TEST_ASSERT_TRUE(decodeRegs(high).phInRange);
 }
 
+// ---------------------------------------------------------------------------
+// Converter echo
+// ---------------------------------------------------------------------------
+//
+// Auto-flow-control RS485<->TTL modules key the bus by sensing the TX line, and
+// some present the transmitted bytes back on their own RX. The buffer then holds
+// our 8-byte request followed by the 19-byte reply. Before decode() resynced,
+// this failed CRC on every single transaction and looked exactly like a wiring
+// fault. See docs/hardware/npk-7in1-probe.md#converter-selection.
+
+void test_echoed_request_before_response_still_decodes(void) {
+    uint8_t buf[soil::kMaxRxLen] = {0};
+    const size_t echo = soil::buildRequest(buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_size_t(modbus::kRequestLen, echo);
+    buildResponse(buf + echo, kGoodRegs);
+
+    const soil::Reading r = soil::decode(buf, echo + soil::kResponseLen);
+
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_EQUAL(modbus::Error::None, r.error);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 42.5f, r.moisture);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 24.8f, r.temperature);
+    TEST_ASSERT_EQUAL_UINT16(95, r.nitrogen);
+}
+
+void test_arbitrary_leading_noise_is_skipped(void) {
+    uint8_t buf[soil::kMaxRxLen] = {0};
+    // Bytes that look like the start of a frame but are not one: same address,
+    // same function code. Only the CRC over the whole window rules them out.
+    buf[0] = 0x01;
+    buf[1] = 0x03;
+    buf[2] = 0x0E;
+    buildResponse(buf + 3, kGoodRegs);
+
+    const soil::Reading r = soil::decode(buf, 3 + soil::kResponseLen);
+
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 6.8f, r.ph);
+}
+
+void test_clean_response_is_unaffected_by_resync(void) {
+    // The no-echo path must behave exactly as it did before resync existed.
+    uint8_t f[soil::kResponseLen];
+    buildResponse(f, kGoodRegs);
+
+    const soil::Reading r = soil::decode(f, sizeof(f));
+
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_EQUAL(modbus::Error::None, r.error);
+}
+
+void test_echo_alone_without_response_is_not_a_reading(void) {
+    // Converter echoed, probe never answered. This must report a failure, not
+    // manufacture a reading out of our own request.
+    uint8_t buf[soil::kMaxRxLen] = {0};
+    const size_t echo = soil::buildRequest(buf, sizeof(buf));
+
+    const soil::Reading r = soil::decode(buf, echo);
+
+    TEST_ASSERT_FALSE(r.valid);
+}
+
+void test_corrupt_frame_is_still_reported_as_corrupt(void) {
+    // Resync must not flatten a specific diagnosis into "nothing found": a
+    // structurally-correct frame with a bad CRC still reports CrcMismatch,
+    // which is what tells you it is bus noise rather than baud or address.
+    uint8_t f[soil::kResponseLen];
+    buildResponse(f, kGoodRegs);
+    f[5] ^= 0xFF;
+
+    const soil::Reading r = soil::decode(f, sizeof(f));
+
+    TEST_ASSERT_FALSE(r.valid);
+    TEST_ASSERT_EQUAL(modbus::Error::CrcMismatch, r.error);
+}
+
+void test_frame_complete_gates_the_read_loop(void) {
+    // The port stops reading the instant this turns true. It must stay false
+    // for a partial frame, or the loop exits mid-reply.
+    uint8_t f[soil::kResponseLen];
+    buildResponse(f, kGoodRegs);
+
+    for (size_t n = 0; n < soil::kResponseLen; ++n) {
+        TEST_ASSERT_FALSE(soil::frameComplete(f, n));
+    }
+    TEST_ASSERT_TRUE(soil::frameComplete(f, soil::kResponseLen));
+}
+
+// ---------------------------------------------------------------------------
+// Coefficient write frame
+// ---------------------------------------------------------------------------
+
+void test_coefficient_write_frame_shape(void) {
+    uint8_t out[modbus::writeRequestLen(soil::kCoefficientRegCount)] = {0};
+    const size_t n = soil::buildCoefficientWrite(out, sizeof(out), 0.25f, 0.13f, 0.55f);
+
+    TEST_ASSERT_EQUAL_size_t(sizeof(out), n);
+    TEST_ASSERT_EQUAL_HEX8(0x01, out[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x10, out[1]);
+    TEST_ASSERT_EQUAL_HEX8(soil::kCoefficientRegCount, out[5]); // three floats
+    TEST_ASSERT_EQUAL_HEX8(2 * soil::kCoefficientRegCount, out[6]);
+}
+
+void test_coefficient_write_carries_the_values(void) {
+    // Reading the payload back out is the only host-side check that the three
+    // coefficients land in the order N, P, K rather than shuffled.
+    uint8_t out[modbus::writeRequestLen(soil::kCoefficientRegCount)] = {0};
+    soil::buildCoefficientWrite(out, sizeof(out), 0.25f, 0.13f, 0.55f);
+
+    const float expected[3] = {0.25f, 0.13f, 0.55f};
+    for (size_t i = 0; i < 3; ++i) {
+        const size_t off = 7 + 4 * i;
+        const uint16_t hi = static_cast<uint16_t>(out[off]) << 8 | out[off + 1];
+        const uint16_t lo = static_cast<uint16_t>(out[off + 2]) << 8 | out[off + 3];
+        TEST_ASSERT_EQUAL_FLOAT(expected[i], modbus::registersToFloat(hi, lo));
+    }
+}
+
+void test_coefficient_write_rejects_small_buffer(void) {
+    uint8_t small[8] = {0};
+    TEST_ASSERT_EQUAL_size_t(0, soil::buildCoefficientWrite(small, sizeof(small), 1, 1, 1));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
 
@@ -260,6 +383,17 @@ int main(int, char**) {
     RUN_TEST(test_ph_above_device_range_is_flagged);
     RUN_TEST(test_ph_within_device_range_is_accepted);
     RUN_TEST(test_ph_at_range_boundaries_is_accepted);
+
+    RUN_TEST(test_echoed_request_before_response_still_decodes);
+    RUN_TEST(test_arbitrary_leading_noise_is_skipped);
+    RUN_TEST(test_clean_response_is_unaffected_by_resync);
+    RUN_TEST(test_echo_alone_without_response_is_not_a_reading);
+    RUN_TEST(test_corrupt_frame_is_still_reported_as_corrupt);
+    RUN_TEST(test_frame_complete_gates_the_read_loop);
+
+    RUN_TEST(test_coefficient_write_frame_shape);
+    RUN_TEST(test_coefficient_write_carries_the_values);
+    RUN_TEST(test_coefficient_write_rejects_small_buffer);
 
     return UNITY_END();
 }

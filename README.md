@@ -4,7 +4,7 @@ Field-node firmware for the **AgroSmart** precision-agriculture system. A NodeMC
 ESP-12E (ESP8266) samples a water sensor board and a soil probe, applies
 calibration and temperature compensation, and publishes readings as versioned JSON.
 
-[![tests](https://img.shields.io/badge/tests-109%20passing-brightgreen)](test/README)
+[![tests](https://img.shields.io/badge/tests-194%20passing-brightgreen)](test/README)
 [![firmware](https://img.shields.io/badge/firmware-MIT-blue)](LICENSE)
 [![docs](https://img.shields.io/badge/docs-CC%20BY%204.0-lightgrey)](LICENSE-docs)
 
@@ -38,15 +38,18 @@ is the single most common cause of a sensor that appears dead.
 |---|---|---|---|
 | 4-in-1 RX (← board TX) | D5 | 14 | 9600, **via divider** |
 | 4-in-1 TX (→ board RX) | D6 | 12 | |
-| Soil probe RX (← converter TX) | D7 | 13 | 4800, **via divider** |
-| Soil probe TX (→ converter RX) | D1 | 5 | |
+| Soil probe RX (← converter TXD) | D7 | 13 | 4800, **via divider** |
+| Soil probe TX (→ converter RXD) | D1 | 5 | 3.3 V direct |
 | Water-level power gate | D2 | 4 | duty-cycled to prevent trace corrosion |
 | Debug + flashing | — | 1/3 | UART0 on USB, 115200 |
 
 Both sensors run on `SoftwareSerial`, which is comfortable at these rates and
 leaves **UART0 on USB for logging throughout** — no `Serial.swap()`, no external
 USB-TTL adapter, no boot-strap-pin risk on D8. There is no DE/RE pin because the
-supplied RS485 converter does automatic direction control.
+RS485 converter is an **auto-flow-control module** — an HW-097 (bare MAX485) was
+tried first and rejected, which
+[`docs/hardware/npk-7in1-probe.md`](docs/hardware/npk-7in1-probe.md#converter-selection)
+explains. It is still a 5 V part, so its TXD keeps the divider.
 
 ---
 
@@ -65,11 +68,33 @@ pio run -e sniffer -t upload
 pio device monitor -e sniffer
 ```
 
-Optional, and not needed until Phase F:
+### Before it will publish anything
 
 ```bash
-cp include/secrets.example.h include/secrets.h
+cp include/secrets.example.h include/secrets.h   # then set AGRO_DEVICE_TOKEN
 ```
+
+Without a device token every publish reports `not-configured` and readings only
+spool. The build still succeeds without `secrets.h` — it is gitignored, so CI and
+a fresh clone must not depend on it — and the node says so loudly at boot.
+
+WiFi credentials do **not** belong in that file in normal use: an unprovisioned
+node raises a `AgroSensor-Setup` captive portal. The `WIFI_SSID` define exists
+only for bench work, where a portal on every reflash is a nuisance.
+
+### Developing the uplink without a backend
+
+The real ingest endpoint does not exist yet, so develop against the mock:
+
+```bash
+python tools/mock-ingest.py                  # accept everything
+python tools/mock-ingest.py --mode down      # simulate an outage
+python tools/mock-ingest.py --fail-rate 0.5  # exercise backoff and the spool
+```
+
+Point `AGRO_INGEST_URL` in `include/config.h` at your machine's **LAN address**,
+not localhost — the request comes from the ESP8266. The failure modes are the
+interesting ones: `--mode reject` must *not* be spooled, `--mode down` must be.
 
 ---
 
@@ -118,13 +143,14 @@ the decomposition and how each module is broken down before coding.
 |---|---|
 | A — Toolchain | ✅ Arduino framework; both envs build clean, no warnings |
 | B — 4-in-1 protocol | ⬜ **Blocked on hardware.** Sniffer ready |
-| C — Modbus soil probe | ✅ Implemented + tested; needs on-hardware cross-check |
-| D — Calibration | ✅ Maths done + tested; LittleFS persistence pending |
+| C — Modbus soil probe | 🟡 Read + write paths implemented and tested; **needs on-hardware cross-check** |
+| D — Calibration | 🟡 pH and EC→nutrient maths tested, persisted to LittleFS; no on-node way to enter calibration points |
 | E — Integration | ✅ Both sensors sampled, payload built and logged |
-| F — Network delivery | ⬜ WiFi, NTP, store-and-forward, HTTP POST, OTA |
+| F — Network delivery | 🟡 WiFi, NTP, HTTP uplink and store-and-forward working against a mock; **TLS and OTA outstanding** |
 
-Firmware footprint: RAM 37.1%, Flash 26.9% — leaving headroom for the ~16–22 KB
-BearSSL needs per TLS handshake in Phase F.
+✅ means the code exists and its decisions are covered by host tests — not that
+it has been confirmed against real hardware. [`docs/ROADMAP.md`](docs/ROADMAP.md)
+tracks that distinction and every open gap behind these rows.
 
 ### Both vendor sample-code bugs are fixed
 
