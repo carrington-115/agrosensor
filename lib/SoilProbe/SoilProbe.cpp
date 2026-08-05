@@ -8,8 +8,37 @@ size_t buildRequest(uint8_t* out, size_t outCap, uint8_t addr) {
     return modbus::buildReadRequest(out, outCap, addr, kStartRegister, kRegisterCount);
 }
 
-Reading decode(const uint8_t* frame, size_t len, uint8_t expectedAddr) {
+size_t buildCoefficientWrite(uint8_t* out, size_t outCap, float nitrogen, float phosphorus,
+                             float potassium, uint8_t addr) {
+    const float values[3] = {nitrogen, phosphorus, potassium};
+
+    uint16_t regs[kCoefficientRegCount];
+    for (size_t i = 0; i < 3; ++i) {
+        modbus::floatToRegisters(values[i], &regs[2 * i], &regs[2 * i + 1]);
+    }
+
+    return modbus::buildWriteMultiple(out, outCap, addr, kNpkCoefficientRegister, regs,
+                                      kCoefficientRegCount);
+}
+
+bool frameComplete(const uint8_t* buf, size_t len, uint8_t expectedAddr) {
+    return modbus::findResponse(buf, len, expectedAddr, kRegisterCount) != modbus::kNotFound;
+}
+
+Reading decode(const uint8_t* buf, size_t len, uint8_t expectedAddr) {
     Reading r;
+
+    // Resync past anything ahead of the reply — in practice, our own request
+    // echoed back by the RS485 converter. When nothing clean is found we fall
+    // through to verifying from offset 0, which keeps the precise diagnosis
+    // (Exception, LengthMismatch, CrcMismatch...) instead of flattening every
+    // failure into "not found".
+    const size_t off = modbus::findResponse(buf, len, expectedAddr, kRegisterCount);
+    const uint8_t* frame = buf;
+    if (off != modbus::kNotFound) {
+        frame = buf + off;
+        len = modbus::responseLen(kRegisterCount);
+    }
 
     r.error = modbus::verifyResponse(frame, len, expectedAddr, kRegisterCount);
     if (r.error != modbus::Error::None) {

@@ -86,18 +86,43 @@ be done with a bench solution.
 1. **Send soil samples to a lab.** There is no substitute. Take them from the same
    spots and depths where the probe sits, at the same time as a probe reading.
 2. Record the probe's EC alongside each lab result.
-3. Derive a coefficient and offset per nutrient from those pairs. More sample
-   points across your actual range gives a more honest fit; two points at similar
-   EC gives you a line through noise.
-4. Write the coefficients to the probe's **IEEE-754 floating-point coefficient
-   registers** (the N/P/K registers at `0x0004`–`0x0006` are read/write, and
-   default to raw conductivity until you do).
-5. Set `Reading::npkEstimated` to `false` **only then** — it propagates into the
-   telemetry `quality` block, and flipping it prematurely tells every downstream
-   consumer these are lab-grade numbers.
+3. Derive a coefficient and offset per nutrient from those pairs with
+   [`calib::fitNutrient()`](../../lib/Calibration/Calibration.h). More sample
+   points across your actual range gives a more honest fit; points at similar EC
+   give you a line through noise, and `fitNutrient` **refuses** that case rather
+   than returning a confident slope derived from no variation.
+4. Store the fits — then `npkEstimated` becomes `false` on its own, because it is
+   computed from whether valid fits exist rather than hardcoded. See below.
+
+### Two places the coefficients can live — pick ONE
+
+**Host-side (what the firmware does).** The fits are stored in `/calib.dat` and
+applied to the probe's raw EC in `buildSnapshot()`. Reversible, host-testable,
+and it needs no writes to the device.
+
+**Device-side.** `soil::Port::writeCoefficients()` pushes the three floats into
+the probe's IEEE-754 coefficient registers using Modbus function `0x10`. The
+values then apply to any Modbus master that reads the probe, not just this node.
+
+> **⚠ Doing both applies the correlation twice.** The result is well-formed,
+> plausible, and wrong. There is no way to detect it downstream.
+>
+> **⚠ `soil::kNpkCoefficientRegister` is unverified.** The manual confirms the
+> coefficient registers exist but not their addresses. The N/P/K registers are
+> read/**write**, so a misplaced write is silent and not undoable. Confirm the
+> address with a USB-RS485 dongle and an independent Modbus poller first, and
+> check that a written float round-trips — word order across two registers is a
+> per-vendor choice, and a swapped pair decodes to a wildly wrong but perfectly
+> well-formed number. Tracked as S1 in [`../ROADMAP.md`](../ROADMAP.md).
+
+Unless you specifically need other masters to see calibrated values, prefer
+host-side. It is the reversible option.
 
 ### Until you have done this
 
+- `npkEstimated` stays `true` in every payload, and
+  [`../integration/dashboard-contract.md`](../integration/dashboard-contract.md)
+  says nothing downstream may build fertiliser recommendations while it is set.
 - Treat N/P/K as **relative trend indicators** — same probe, same field, over
   time. They are genuinely useful for comparing plots or spotting change.
 - Do not build fertiliser recommendations on the absolute mg/kg figures.
@@ -134,8 +159,17 @@ labels its `sunlight` column "lux", which is a mismatch recorded in
 
 ## Persistence
 
-Calibration constants belong in LittleFS so they survive a reflash, loaded during
-`setup()`. `lib/Calibration` is deliberately pure — no filesystem — so the maths
-stays host-testable; the persistence layer is a separate concern and is **not yet
-implemented** (`phCalibration` is currently initialised to identity in
-`src/main.cpp`).
+Calibration constants live in LittleFS at `/calib.dat` and are loaded during
+`setup()`, so they survive a reflash.
+
+The split is deliberate. `lib/Calibration/CalibrationRecord.{h,cpp}` owns the
+byte layout, the version byte and the checksum, and is pure — so every way a
+record can be wrong is reproducible on the host.
+`lib/Calibration/CalibrationStore.{h,cpp}` is the LittleFS wrapper and contains
+no judgement at all.
+
+**Any integrity failure means "no calibration", never "partial calibration".**
+A bad magic, an unrecognised version, or a failed checksum all fall back to
+identity: an uncalibrated node that still reports numbers, and reports them
+flagged as uncalibrated. Adopting half a record would give a confidently wrong
+one, and nothing downstream could detect it.

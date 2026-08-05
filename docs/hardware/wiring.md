@@ -19,7 +19,8 @@ ground, giving ≈3.3 V from a 5 V input. A bidirectional level-shifter module w
 too. Lines going the other way (ESP → sensor) are generally fine as-is, since
 3.3 V clears most 5 V parts' logic-HIGH threshold.
 
-**Verify the RS485↔TTL converter's logic level** — many are 5 V.
+**The RS485↔TTL converter is a 5 V part**, so its TXD needs a divider like any
+other sensor line. Dropping the DE/RE pin did not drop this requirement.
 
 **⚠ Watch polarity on the soil probe**, both on power and on the A/B differential
 pair. Its manual warns that reversed wiring can destroy the device.
@@ -32,8 +33,8 @@ pair. Its manual warns that reversed wiring can destroy the device.
 |---|---|---|---|
 | 4-in-1 RX (← board TX) | D5 | 14 | 9600 baud, **via divider** |
 | 4-in-1 TX (→ board RX) | D6 | 12 | only load-bearing if the board is request-response |
-| Soil probe RX (← converter TX) | D7 | 13 | 4800 baud, **via divider** |
-| Soil probe TX (→ converter RX) | D1 | 5 | |
+| Soil probe RX (← converter TXD) | D7 | 13 | 4800 baud, **via divider** |
+| Soil probe TX (→ converter RXD) | D1 | 5 | 3.3 V direct, no divider |
 | Water-level power gate | D2 | 4 | drives the trace sensor's supply |
 | Debug + flashing | — | 1/3 | UART0 on USB, 115200 |
 
@@ -49,12 +50,16 @@ Constraints the map respects:
   RX pin.
 - **Boot-strap pins**: GPIO0 (D3) and GPIO2 (D4) must be HIGH at boot; GPIO15 (D8)
   must be LOW. All three are avoided.
-- **No DE/RE pin** is needed: the supplied RS485 converter does automatic
-  direction control. That removes the classic Modbus bug where flipping direction
-  before the last byte clears the shift register truncates the request. If you
-  substitute a bare MAX485, direction handling has to be added to
-  `soil::Port::poll()` — and prefer a **MAX3485** (3.3 V native) to avoid
-  reintroducing the level-shifting problem.
+- **No DE/RE pin** is needed: the RS485 converter is an **auto-flow-control
+  module** — VCC/GND/TXD/RXD only — which senses the TX line and flips the bus
+  itself. That removes the classic Modbus bug where flipping direction before the
+  last byte clears the shift register truncates the request, and it spends no
+  GPIO, which matters here because every other usable pin is taken.
+
+  This replaced an **HW-097** (bare MAX485 breakout: 5 V-only, DE/RE brought
+  out), which was tried and rejected. Substituting any bare MAX485 brings the
+  direction problem back into `soil::Port::poll()` — prefer a **MAX3485**
+  (3.3 V native) if you ever must.
 
 ### The one hard rule in software
 
@@ -115,7 +120,24 @@ Do not wire everything and hope.
    the ESP pin for a 5 V input before connecting anything.
 3. Wire the 4-in-1 alone. Flash `env:sniffer` and decode the protocol
    ([`ph-4in1-protocol.md`](ph-4in1-protocol.md)).
-4. Wire the soil probe alone. Cross-check the register map with a USB-RS485 dongle
-   and an independent Modbus poller before trusting our decode.
-5. Only then run both together, and watch for CRC failures that appear only in the
+4. **Power the RS485 converter alone, before the probe.** Meter its TXD: it
+   should idle high at the 5 V rail, and ≈3.3 V after the divider at D7. Getting
+   this wrong is what kills an ESP8266 pin, and it is much cheaper to find here
+   than after the probe is in the ground.
+5. Wire the soil probe alone. **Watch A/B polarity** — reversed wiring can
+   destroy it. Cross-check the register map with a USB-RS485 dongle and an
+   independent Modbus poller before trusting our decode.
+6. Only then run both together, and watch for CRC failures that appear only in the
    combined configuration — that points at the RX arbitration, not the wiring.
+
+### If the probe never answers
+
+The typed `modbus::Error` narrows it fast:
+
+- `TooShort` (nothing came back) — baud (4800, **not** 9600), slave address, A/B
+  swapped, or the converter is not transmitting at all. On an auto-flow-control
+  module the first suspect is its **RXD input**: it takes 3.3 V from D1 directly,
+  and if that does not clear the module's threshold it never keys the bus.
+- `CrcMismatch` (bytes came back, wrong) — bus noise, or a converter that echoes
+  the request back on its own RX. The driver resyncs past a leading echo
+  (`modbus::findResponse`), so a persistent mismatch here is genuinely the line.

@@ -50,6 +50,27 @@ constexpr uint16_t kRegisterCount = 7;
 /// Expected response length: 3 header + 14 data + 2 CRC = 19 bytes.
 constexpr size_t kResponseLen = modbus::responseLen(kRegisterCount);
 
+/// How much the port is prepared to receive for one transaction.
+///
+/// Sized for a converter that echoes the request: a full request in front of a
+/// full response. Reading only kResponseLen bytes in that situation truncates
+/// the real reply mid-frame, and every transaction fails.
+constexpr size_t kMaxRxLen = kResponseLen + modbus::kRequestLen;
+
+/// First IEEE-754 coefficient register, and how many registers one float takes.
+///
+/// ⚠ UNVERIFIED. The manual documents that the probe has floating-point
+/// coefficient and deviation registers behind the N/P/K values, but not their
+/// addresses. This offset is a placeholder that MUST be confirmed against the
+/// device — with a USB-RS485 dongle and an independent Modbus poller — before
+/// anything is written. Writing a float to the wrong register on a probe whose
+/// registers are read/write is not something you can undo by reading it back.
+///
+/// Tracked as S1 in docs/ROADMAP.md. Until it is confirmed, prefer the
+/// host-side nutrient fit (calib::fitNutrient), which needs no writes at all.
+constexpr uint16_t kNpkCoefficientRegister = 0x0016;
+constexpr uint16_t kRegistersPerFloat = 2;
+
 /// The device's real pH window. Outside this, the number is not trustworthy
 /// even though the register will happily report it.
 constexpr float kPhMin = 3.0f;
@@ -77,9 +98,14 @@ struct Reading {
     uint16_t phosphorus = 0; ///< mg/kg, EC-derived
     uint16_t potassium = 0;  ///< mg/kg, EC-derived
 
-    /// Always true until per-soil coefficients are written to the probe.
-    /// Propagates into the telemetry payload's `quality` block so nothing
-    /// downstream mistakes these for measured values.
+    /// Always true HERE, because these are the probe's own numbers and those
+    /// are always back-calculated from EC.
+    ///
+    /// The payload's flag is computed separately in src/main.cpp, from whether
+    /// lab-derived fits have been loaded — see docs/hardware/calibration.md.
+    /// Keeping the two apart means this struct always describes what the device
+    /// actually said, and the calibration question is answered where the
+    /// calibration lives.
     bool npkEstimated = true;
 
     /// False when pH fell outside the device's real 3–9 window. The reading is
@@ -99,6 +125,13 @@ struct Reading {
     modbus::Error error = modbus::Error::TooShort;
 };
 
+/// True once `buf` contains a complete, CRC-valid reply.
+///
+/// The port polls this so it can stop reading the instant the frame is in,
+/// rather than always waiting out the timeout. Pure, so the decision that ends
+/// a transaction is host-testable even though the read loop is not.
+bool frameComplete(const uint8_t* buf, size_t len, uint8_t expectedAddr = kDefaultAddress);
+
 /// Decodes a raw Modbus response into engineering units.
 ///
 /// Pure function over bytes — no serial port, no Arduino.h, no globals. This
@@ -107,15 +140,37 @@ struct Reading {
 /// it pure means every case (negative temperature, dry soil, corrupt CRC,
 /// truncated frame) is reproducible on the host from a captured fixture.
 ///
+/// `buf` may carry leading bytes that are not part of the reply — an RS485
+/// converter echoing our own request is the expected case — and decode()
+/// resyncs past them via modbus::findResponse.
+///
 /// A frame that fails verification yields `valid == false` and a zeroed
 /// reading. It never returns partially-decoded data, because a plausible wrong
 /// number is worse than a detected error.
-Reading decode(const uint8_t* frame, size_t len, uint8_t expectedAddr = kDefaultAddress);
+Reading decode(const uint8_t* buf, size_t len, uint8_t expectedAddr = kDefaultAddress);
 
 /// Builds the poll request. Thin wrapper over modbus::buildReadRequest that
 /// pins the register window, so callers cannot ask for the wrong range.
 /// For address 0x01 this produces exactly: 01 03 00 00 00 07 04 08
 size_t buildRequest(uint8_t* out, size_t outCap, uint8_t addr = kDefaultAddress);
+
+/// Registers needed for one coefficient write: three floats, two registers each.
+constexpr uint16_t kCoefficientRegCount = 3 * kRegistersPerFloat;
+
+/// Builds a function-0x10 frame writing N, P and K coefficients to the probe.
+///
+/// This is the DEVICE-SIDE half of NPK calibration, and it is an ALTERNATIVE to
+/// the host-side fit, not a companion to it. Doing both applies the correlation
+/// twice, and the result is well-formed, plausible, and wrong. Pick one:
+///
+///   host-side (calib::fitNutrient + applyNutrient) — reversible, testable,
+///     needs no writes, and is what src/main.cpp uses.
+///   device-side (this) — survives being read by any other Modbus master, but
+///     depends on kNpkCoefficientRegister being right, which is unverified.
+///
+/// Returns bytes written, or 0 on a bad buffer.
+size_t buildCoefficientWrite(uint8_t* out, size_t outCap, float nitrogen, float phosphorus,
+                             float potassium, uint8_t addr = kDefaultAddress);
 
 } // namespace soil
 

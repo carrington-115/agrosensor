@@ -60,6 +60,61 @@ float apply(const Linear& cal, float raw) {
     return cal.slope * raw + cal.offset;
 }
 
+NutrientFit identityNutrient() {
+    NutrientFit f; // coefficient 1, offset 0, valid == false
+    return f;
+}
+
+NutrientFit fitNutrient(const NutrientPoint* points, size_t n) {
+    NutrientFit f; // valid == false by default
+
+    if (points == nullptr || n < kMinNutrientPoints) {
+        return f;
+    }
+
+    float sumX = 0.0f, sumY = 0.0f, sumXX = 0.0f, sumXY = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        const float x = points[i].ec;
+        const float y = points[i].lab;
+        if (!isFinite(x) || !isFinite(y)) {
+            // One bad row invalidates the whole fit rather than skewing it
+            // quietly. A lab result nobody can explain is worth stopping for.
+            return f;
+        }
+        sumX += x;
+        sumY += y;
+        sumXX += x * x;
+        sumXY += x * y;
+    }
+
+    const float count = static_cast<float>(n);
+    const float denominator = count * sumXX - sumX * sumX;
+
+    // Proportional to the variance of the EC values. Near zero means every
+    // sample was taken at effectively the same conductivity, so there is no
+    // range to fit across — the slope would be noise divided by noise.
+    if (fabsf(denominator) < kMinRawSeparation) {
+        return f;
+    }
+
+    f.coefficient = (count * sumXY - sumX * sumY) / denominator;
+    f.offset = (sumY - f.coefficient * sumX) / count;
+
+    if (!isFinite(f.coefficient) || !isFinite(f.offset)) {
+        return f;
+    }
+
+    f.valid = true;
+    return f;
+}
+
+float applyNutrient(const NutrientFit& fit, float ec) {
+    if (!fit.valid) {
+        return ec;
+    }
+    return fit.coefficient * ec + fit.offset;
+}
+
 float slopeMvAt(float tempC) {
     if (!isFinite(tempC) || tempC < kMinTempC) {
         return kSlopeAt25Mv;

@@ -7,21 +7,47 @@
 // host-side tests (`pio test -e native`). If you find yourself adding a
 // calculation here, it probably belongs in a module where it can be tested.
 //
-// Status: Phases A–E. Sensors are read, calibrated, and the telemetry document
-// is built and logged. Phase F (WiFiManager provisioning, NTP, LittleFS
-// store-and-forward, HTTP POST, OTA) is not wired up yet — the ingest endpoint
-// does not exist. See the plan and docs/integration/dashboard-contract.md.
+// Status: Phases A–F. Sensors are read and calibrated, the telemetry document is
+// built, and it is delivered over HTTP with a LittleFS spool behind it for when
+// delivery fails. TLS and OTA are still outstanding, and the real ingest
+// endpoint does not exist — development is against tools/mock-ingest.py.
+// See docs/ROADMAP.md and docs/integration/dashboard-contract.md.
 
 #include <Arduino.h>
 #include <SoftwareSerial.h>
 
+#include "Backoff.h"
 #include "Calibration.h"
+#include "CalibrationStore.h"
+#include "HttpUplink.h"
+#include "NetTypes.h"
 #include "Payload.h"
 #include "Ph4in1.h"
 #include "Ph4in1Port.h"
 #include "SoilProbe.h"
 #include "SoilProbePort.h"
+#include "SpoolStore.h"
+#include "TimeSync.h"
+#include "Uplink.h"
+#include "WifiLink.h"
 #include "config.h"
+
+// secrets.h is gitignored, so a fresh clone (and CI) does not have one. Build
+// anyway with empty defaults: the node then raises the provisioning portal and
+// reports NotConfigured on publish, which is a legible state rather than a
+// build failure nobody can reproduce.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#endif
+#ifndef WIFI_PASSWORD
+#define WIFI_PASSWORD ""
+#endif
+#ifndef AGRO_DEVICE_TOKEN
+#define AGRO_DEVICE_TOKEN ""
+#endif
 
 // ---------------------------------------------------------------------------
 // Peripherals
@@ -46,10 +72,28 @@ static soil::Port soilPort(soilSerial, soil::kDefaultAddress);
 static ph4in1::CsvLayout waterLayout;
 static ph4in1::Port waterPort(waterSerial, waterLayout);
 
-// Identity until a two-point calibration has been performed and loaded.
-// calib::apply() passes values through unchanged for an invalid fit, so an
-// uncalibrated node still reports numbers rather than nothing.
-static calib::Linear phCalibration = calib::identity();
+// Loaded from LittleFS at boot; identity until then.
+//
+// calib::apply() and calib::applyNutrient() pass values through unchanged for
+// an invalid fit, so an uncalibrated node still reports numbers rather than
+// nothing — and reports them flagged as uncalibrated, which is the part that
+// matters downstream.
+static calib::Record calibration;
+
+// ---------------------------------------------------------------------------
+// Network
+// ---------------------------------------------------------------------------
+//
+// The composition root holds `Uplink&`, not HttpUplink. Nothing below this
+// point names HTTP, which is what makes the transport replaceable: TLS or MQTT
+// later is a sibling class and one changed line here. See lib/Net/Uplink.h.
+
+static net::WifiLink wifi(AGRO_PORTAL_SSID, AGRO_PORTAL_TIMEOUT_S);
+static net::TimeSync timeSync;
+static net::HttpUplink httpUplink(wifi, AGRO_INGEST_URL, AGRO_DEVICE_TOKEN, PUBLISH_TIMEOUT_MS);
+static net::Uplink& uplink = httpUplink;
+
+static spool::SpoolStore spoolStore(SPOOL_SLOTS, SPOOL_SLOT_BYTES);
 
 // ---------------------------------------------------------------------------
 // Scheduling state
@@ -58,6 +102,12 @@ static calib::Linear phCalibration = calib::identity();
 static uint32_t bootMillis = 0;
 static uint32_t nextSampleAt = 0;
 static uint32_t nextStatsAt = 0;
+
+/// Consecutive failed publishes, feeding the backoff. Reset by any success.
+static uint32_t publishFailures = 0;
+
+/// Earliest millis() at which another publish may be attempted.
+static uint32_t nextPublishAt = 0;
 
 /// Latest reading from the free-running 4-in-1 board. Kept between cycles
 /// because the board emits on its own schedule, not ours.
@@ -126,6 +176,22 @@ static void logWater(const ph4in1::Reading& r) {
     }
 }
 
+/// Clamps a fitted nutrient concentration into the payload's uint16_t.
+///
+/// A least-squares fit has no idea that a negative nitrogen concentration is
+/// meaningless, and will happily produce one at low EC if the lab pairs
+/// extrapolate that way. Clamping at zero is the honest floor; the alternative
+/// is a wrapped uint16_t reporting 65000 mg/kg.
+static uint16_t toMgPerKg(float value) {
+    if (!(value > 0.0f)) { // also catches NaN
+        return 0;
+    }
+    if (value > 65535.0f) {
+        return 65535;
+    }
+    return static_cast<uint16_t>(value + 0.5f);
+}
+
 /// Maps driver readings onto the neutral telemetry Snapshot.
 ///
 /// Deliberately explicit rather than hidden inside Telemetry: this mapping is
@@ -138,9 +204,15 @@ static telemetry::Snapshot buildSnapshot(const soil::Reading& s, bool haveW,
     snap.firmware = AGRO_FIRMWARE_VERSION;
     snap.uptimeSeconds = (millis() - bootMillis) / 1000UL;
 
-    // epoch stays 0 until NTP is wired up in Phase F, which tells the server to
-    // stamp arrival time rather than trust a clock we know is wrong.
-    snap.epoch = 0;
+    // 0 until SNTP lands, which tells the server to stamp arrival time rather
+    // than trust a clock we know is wrong. TimeSync refuses to report anything
+    // implausible, so this is never a confident 1970.
+    snap.epoch = timeSync.epoch();
+
+    if (wifi.connected()) {
+        snap.rssi = wifi.rssi();
+        snap.hasRssi = true;
+    }
 
     if (s.valid) {
         snap.soilTemperature = s.temperature;
@@ -150,11 +222,35 @@ static telemetry::Snapshot buildSnapshot(const soil::Reading& s, bool haveW,
         snap.salinity = s.salinity;
         snap.hasSalinity = true;
         snap.hasNpk = true;
-        snap.nitrogen = s.nitrogen;
-        snap.phosphorus = s.phosphorus;
-        snap.potassium = s.potassium;
-        snap.npkEstimated = s.npkEstimated;
         snap.soilDry = s.likelyDry;
+
+        // N/P/K, and the one flag the dashboard is contractually required to
+        // respect.
+        //
+        // The probe hands back three numbers that are all the same conductivity
+        // measurement wearing different scaling factors. If lab-derived
+        // per-soil fits have been loaded, apply them to EC directly — that is
+        // what the fits were derived from, and it is closer to the measurement
+        // than rescaling the probe's own guess would be.
+        //
+        // npkEstimated then follows from whether a fit exists, rather than
+        // being hardcoded true as it was. Flipping it means "these came from a
+        // laboratory", and docs/integration/dashboard-contract.md says nobody
+        // may build fertiliser recommendations while it is set.
+        const bool calibrated = calibration.nitrogen.valid && calibration.phosphorus.valid &&
+                                calibration.potassium.valid;
+
+        if (calibrated) {
+            snap.nitrogen = toMgPerKg(calib::applyNutrient(calibration.nitrogen, s.conductivity));
+            snap.phosphorus =
+                toMgPerKg(calib::applyNutrient(calibration.phosphorus, s.conductivity));
+            snap.potassium = toMgPerKg(calib::applyNutrient(calibration.potassium, s.conductivity));
+        } else {
+            snap.nitrogen = s.nitrogen;
+            snap.phosphorus = s.phosphorus;
+            snap.potassium = s.potassium;
+        }
+        snap.npkEstimated = !calibrated;
 
         // Only publish soil pH when it is inside the device's real 3–9 window.
         // Outside it the number is not trustworthy, and omitting beats
@@ -171,7 +267,7 @@ static telemetry::Snapshot buildSnapshot(const soil::Reading& s, bool haveW,
             snap.hasWaterTemperature = true;
         }
         if (w.hasPh && w.phPlausible) {
-            float ph = calib::apply(phCalibration, w.ph);
+            float ph = calib::apply(calibration.ph, w.ph);
 
             // Nernst compensation, but only if the board is not already doing
             // it — double-compensating is worse than not compensating. Which it
@@ -199,6 +295,114 @@ static telemetry::Snapshot buildSnapshot(const soil::Reading& s, bool haveW,
     snap.stabilising = (millis() - bootMillis) < STABILISATION_MS;
 
     return snap;
+}
+
+// ---------------------------------------------------------------------------
+// Delivery
+// ---------------------------------------------------------------------------
+
+/// Buffers a reading that could not be delivered.
+///
+/// A node with no working spool degrades to send-or-drop rather than pretending
+/// otherwise — but it says so, because silently discarding field data is the
+/// kind of failure that is only discovered months later in a gap on a chart.
+static void spoolReading(const char* json, size_t len) {
+    if (!spoolStore.ready()) {
+        Serial.println(F("[spool] unavailable — reading DROPPED"));
+        return;
+    }
+    if (!spoolStore.push(json, len)) {
+        Serial.println(F("[spool] write failed — reading DROPPED"));
+        return;
+    }
+    Serial.printf("[spool] buffered (%u queued", static_cast<unsigned>(spoolStore.count()));
+    if (spoolStore.overwritten() > 0) {
+        // A climbing count means the uplink is not keeping up and the oldest
+        // readings are being lost. Worth seeing every time, not just once.
+        Serial.printf(", %lu overwritten", static_cast<unsigned long>(spoolStore.overwritten()));
+    }
+    Serial.println(")");
+}
+
+/// Sends part of the backlog, oldest first.
+///
+/// Bounded per cycle: clearing an hour-long spool in one pass would monopolise
+/// loop(), starve the 4-in-1's serial buffer and risk a watchdog reset. A
+/// backlog that takes several cycles to clear is the correct trade.
+static void drainSpool() {
+    if (!spoolStore.ready() || spoolStore.empty()) {
+        return;
+    }
+
+    char buf[telemetry::kMaxJsonLen];
+    for (int i = 0; i < SPOOL_DRAIN_PER_CYCLE && !spoolStore.empty(); ++i) {
+        const size_t len = spoolStore.peek(buf, sizeof(buf));
+        if (len == 0) {
+            // Unreadable slot. Drop it rather than let the queue wedge behind
+            // one bad record forever.
+            Serial.println(F("[spool] unreadable record discarded"));
+            spoolStore.pop();
+            continue;
+        }
+
+        const net::PublishResult r = uplink.publish(buf, len);
+        if (r.ok()) {
+            spoolStore.pop();
+        } else if (!net::retryable(r.error)) {
+            Serial.printf("[spool] record rejected permanently (%s) — discarded\n",
+                          net::errorName(r.error));
+            spoolStore.pop();
+        } else {
+            // The link went away again mid-drain. Keep the rest for next time.
+            break;
+        }
+        yield();
+    }
+
+    if (!spoolStore.empty()) {
+        Serial.printf("[spool] %u still queued\n", static_cast<unsigned>(spoolStore.count()));
+    }
+}
+
+/// Publishes one freshly-built document, or buffers it.
+///
+/// The distinction that matters is retryable() — see lib/Net/NetTypes.h. A
+/// server that refused this payload will refuse it again, so spooling it would
+/// consume a slot forever and eventually evict readings that would have been
+/// delivered.
+static void deliver(const char* json, size_t len) {
+    const uint32_t now = millis();
+
+    // Rollover-safe, like every other deadline here.
+    if (static_cast<int32_t>(now - nextPublishAt) < 0) {
+        Serial.println(F("[net] backing off — not attempting"));
+        spoolReading(json, len);
+        return;
+    }
+
+    const net::PublishResult r = uplink.publish(json, len);
+
+    if (r.ok()) {
+        Serial.printf("[net] published (%d)\n", r.status);
+        publishFailures = 0;
+        drainSpool(); // the link is up; spend the rest of the budget on backlog
+        return;
+    }
+
+    Serial.printf("[net] publish failed: %s (status=%d)\n", net::errorName(r.error), r.status);
+
+    if (!net::retryable(r.error)) {
+        Serial.println(F("[net] not retryable — reading DROPPED"));
+        return;
+    }
+
+    const uint32_t wait = net::backoffDelayMs(publishFailures, BACKOFF_MIN_MS, BACKOFF_MAX_MS);
+    nextPublishAt = now + wait;
+    ++publishFailures;
+    Serial.printf("[net] retry in %lu ms (failure %lu)\n", static_cast<unsigned long>(wait),
+                  static_cast<unsigned long>(publishFailures));
+
+    spoolReading(json, len);
 }
 
 static void sampleCycle() {
@@ -244,9 +448,11 @@ static void sampleCycle() {
     if (n == 0) {
         Serial.println("[telemetry] payload build FAILED (buffer too small)");
     } else {
+        // Still logged as well as sent: the contract is being reviewed against
+        // a mock endpoint, and the serial line is the only view of what the
+        // node actually believes.
         Serial.printf("[telemetry] %s\n", json);
-        // Phase F: POST this. Until the ingest endpoint exists it is logged so
-        // the contract can be reviewed against the real thing.
+        deliver(json, n);
     }
 
     Serial.printf("[diag] heap=%u frag=%u%%\n", ESP.getFreeHeap(), ESP.getHeapFragmentation());
@@ -272,12 +478,49 @@ void setup() {
     soilSerial.begin(soil::kBaud, SWSERIAL_8N1, PIN_SOIL_RX, PIN_SOIL_TX);
     listenTo(waterSerial);
 
+    // Spool before WiFi: a node that cannot associate still has readings to
+    // keep, and mounting first means the very first cycle can buffer.
+    if (spoolStore.begin()) {
+        Serial.printf("[spool] ready — %u slots, %u recovered\n",
+                      static_cast<unsigned>(SPOOL_SLOTS),
+                      static_cast<unsigned>(spoolStore.count()));
+
+        // Same volume, so this only works once LittleFS is mounted above.
+        if (calib::CalibrationStore::load(calibration)) {
+            Serial.printf("[calib] loaded — pH %s, NPK %s\n",
+                          calibration.ph.valid ? "fitted" : "identity",
+                          calibration.nitrogen.valid ? "fitted" : "identity");
+        } else {
+            Serial.println(F("[calib] none stored — running uncalibrated"));
+        }
+    } else {
+        Serial.println(F("[spool] LittleFS unavailable — running send-or-drop"));
+        Serial.println(F("[calib] no filesystem — running uncalibrated"));
+    }
+
+    // Bounded by AGRO_PORTAL_TIMEOUT_S. Coming back false is normal and not a
+    // failure: sampling proceeds, readings spool, and the SDK keeps retrying.
+    if (wifi.begin(WIFI_SSID, WIFI_PASSWORD)) {
+        Serial.printf("[wifi] connected, %s (%d dBm)\n", wifi.address(), wifi.rssi());
+    } else {
+        Serial.println(F("[wifi] not connected — sampling and spooling regardless"));
+    }
+    timeSync.begin(NTP_SERVER_PRIMARY, NTP_SERVER_SECONDARY);
+
     bootMillis = millis();
     nextSampleAt = millis() + 2000UL; // first reading shortly after boot
     nextStatsAt = millis() + FRAMING_STATS_INTERVAL_MS;
 
     Serial.printf("[init] sampling every %lu s; probe settles for %lu s\n",
                   SAMPLE_INTERVAL_MS / 1000UL, STABILISATION_MS / 1000UL);
+    Serial.printf("[init] ingest %s\n", AGRO_INGEST_URL);
+    if (AGRO_DEVICE_TOKEN[0] == '\0') {
+        // Worth shouting about: without it every publish reports NotConfigured
+        // and nothing is ever delivered, which otherwise looks like a network
+        // fault rather than a missing file.
+        Serial.println(F("[init] WARNING: no AGRO_DEVICE_TOKEN — publishing disabled."));
+        Serial.println(F("[init] copy include/secrets.example.h to include/secrets.h"));
+    }
 }
 
 void loop() {
@@ -289,6 +532,10 @@ void loop() {
     }
 
     const uint32_t now = millis();
+
+    // Non-blocking: nudges a dropped association at most every
+    // WIFI_RETRY_INTERVAL_MS, and does nothing at all while connected.
+    wifi.poll(now, WIFI_RETRY_INTERVAL_MS);
 
     // Signed comparison so millis() rollover after ~49 days does not wedge the
     // scheduler.

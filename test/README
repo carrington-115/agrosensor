@@ -10,12 +10,16 @@ Current: 109 test cases across 5 suites, all passing.
 
 Layout
 ------
-  test_modbus/       21  CRC-16, frame build, response validation
-  test_soilprobe/    20  register decode, both vendor bugs, dry soil, pH range
-  test_calibration/  18  two-point fit, Nernst compensation, degenerate input
-  test_ph4in1/       34  line framing, format detection, labelled + CSV parsing
-  test_payload/      16  JSON construction, field omission, buffer safety
-  fixtures/              captured frames (see below)
+  test_modbus/       CRC-16, frame build/validate (read 0x03 and write 0x10),
+                     echo resync, IEEE-754 register packing
+  test_soilprobe/    register decode, both vendor bugs, dry soil, pH range,
+                     converter echo, coefficient write frame
+  test_calibration/  two-point pH fit, Nernst compensation, EC->nutrient least
+                     squares, persistence record round-trip and corruption
+  test_ph4in1/       line framing, format detection, labelled + CSV parsing
+  test_payload/      JSON construction, field omission, buffer safety
+  test_net/          status classification, retry policy, backoff, epoch
+  test_queue/        ring index wrap, overwrite-oldest, drain ordering, restore
 
 One test_*/ directory per module, one main() per suite. The native environment
 uses Unity.
@@ -79,20 +83,22 @@ The line is: if it makes a decision, it is testable and it is tested. If it only
 moves bytes between a peripheral and a tested function, it is not.
 
 
-fixtures/
----------
-Real captured frames, named by scenario:
+fixtures/ -- NOT YET CREATED
+---------------------------
+There is no fixtures/ directory today. Every soil frame is constructed in-test
+from crc16(), which is sound because the register layout is fully documented and
+the anchor test pins the CRC to the vendor's own frame.
+
+The directory becomes necessary the moment a real capture disagrees with the
+manual, and for the 4-in-1 it is the ONLY possible source of truth, since that
+board's format is undocumented. The intended shape when it arrives:
 
   soil_good.bin       nominal 19-byte response
   soil_negtemp.bin    temperature register 0xFF9B
   soil_dry.bin        EC 0, NPK all zero
   soil_badcrc.bin     valid structure, corrupt payload
+  soil_echoed.bin     request echoed by the converter, then the response
   ph4in1_*.txt        raw lines from the Phase B sniffer
-
-Currently the soil frames are constructed in-test rather than loaded from disk,
-because the register layout is fully documented. The ph4in1_* fixtures are the
-ones that must come from real hardware -- that board's format is undocumented,
-so Phase B capture is the only source of truth.
 
 WHEN YOU FIND A BUG ON HARDWARE: add the frame that triggered it here and write a
 test for it. That is how this corpus earns its keep over time, and it is the

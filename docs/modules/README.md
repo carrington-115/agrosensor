@@ -45,9 +45,13 @@ in milliseconds, from a fixture, forever.
 
 ### Corollaries
 
-- **No module includes another module's header**, except `SoilProbe` → `ModbusFrame`
-  (a genuine layering dependency: Modbus framing is beneath the probe, not beside
-  it).
+- **No module includes another module's header**, except `SoilProbe` →
+  `ModbusFrame` (a genuine layering dependency: Modbus framing is beneath the
+  probe, not beside it). Headers *within* a module — `HttpUplink` → `NetTypes`,
+  `SpoolStore` → `RingIndex` — are not cross-module includes.
+- **The transport is behind an interface.** `main.cpp` holds a `net::Uplink&`
+  and never names HTTP, so swapping in TLS or MQTT later is a sibling class and
+  one changed line rather than surgery on the sampling loop.
 - **No global state.** Ports are constructed in `main.cpp` and passed in.
 - **`Telemetry` does not know about the drivers.** It takes a neutral `Snapshot`
   struct. The mapping from `soil::Reading` and `ph4in1::Reading` onto it lives
@@ -99,19 +103,24 @@ No module should be more than a sitting's work. If one is, it is two modules.
 
 ## Module status
 
-| Module | Status | Tests | Notes |
-|---|---|---|---|
-| `ModbusFrame` | **Complete** | 21 | CRC anchored on the vendor's documented frame |
-| `SoilProbe` | **Complete** | 20 | Both vendor bugs fixed with named regression tests |
-| `Calibration` | **Complete** | 18 | Persistence to LittleFS not yet implemented |
-| `Telemetry` (payload) | **Complete** | 16 | HTTP transport is Phase F |
-| `Ph4in1` — `LineAssembler` | **Complete** | 10 | Format-independent, survives Phase B |
-| `Ph4in1` — field parser | **Provisional** | 24 | CSV column order is a **guess** until Phase B |
-| `ReadingStore` | **Not started** | — | Phase F: LittleFS ring buffer |
-| `Diagnostics` | **Not started** | — | Phase F; heap/RSSI currently logged inline |
-| `Telemetry` — HTTP | **Not started** | — | Phase F: POST, retry, backoff |
+| Module | Status | Notes |
+|---|---|---|
+| `ModbusFrame` | **Complete** | CRC anchored on the vendor's documented frame; read `0x03`, write `0x10`, echo resync |
+| `SoilProbe` | **Complete** | Both vendor bugs fixed with named regression tests; tolerant of a converter that echoes |
+| `Calibration` | **Complete** | pH fit, EC→nutrient fit, and LittleFS persistence |
+| `Telemetry` (payload) | **Complete** | Neutral `Snapshot`; knows nothing about the drivers |
+| `Ph4in1` — `LineAssembler` | **Complete** | Format-independent, survives Phase B |
+| `Ph4in1` — field parser | **Provisional** | CSV column order is a **guess** until Phase B |
+| `Net` — `NetTypes`, `Backoff` | **Complete** | Failure classification and retry policy, pure |
+| `Net` — `Uplink` | **Complete** | The interface `main.cpp` holds; transport is replaceable |
+| `Net` — `HttpUplink` | **Complete** | Plain HTTP. **TLS outstanding** — see `docs/ROADMAP.md` N1 |
+| `Net` — `WifiLink`, `TimeSync` | **Complete** | Portal with a timeout; `ts` omitted until the clock is plausible |
+| `Queue` — `RingIndex` | **Complete** | Overwrite-oldest ring, pure, survives reboot via `restore()` |
+| `Queue` — `SpoolStore` | **Complete** | LittleFS records at fixed offsets |
+| OTA | **Not started** | `docs/ROADMAP.md` N2 |
 
-**109 host-side tests, all passing.** Run `pio test -e native`.
+Run `pio test -e native`. Every module with a decision in it has a suite;
+see `test/README` for what is deliberately *not* tested and why.
 
 ---
 

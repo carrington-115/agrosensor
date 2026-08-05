@@ -27,8 +27,15 @@
 
 namespace modbus {
 
-/// Function code for "read holding registers" — the only one this node uses.
+/// Function code for "read holding registers".
 constexpr uint8_t kFuncReadHolding = 0x03;
+
+/// Function code for "write multiple registers".
+///
+/// Needed only to push per-soil NPK coefficients into the probe's IEEE-754
+/// coefficient registers — step 4 of docs/hardware/calibration.md, which was
+/// undocumentable-but-unexecutable until this existed.
+constexpr uint8_t kFuncWriteMultiple = 0x10;
 
 /// Modbus broadcast address. Useful for reaching a probe whose address is
 /// unknown, but only when it is the sole device on the bus.
@@ -80,6 +87,71 @@ size_t buildReadRequest(uint8_t* out, size_t outCap, uint8_t addr, uint16_t star
 /// `expectedRegCount` is the register count from the request.
 Error verifyResponse(const uint8_t* frame, size_t len, uint8_t expectedAddr,
                      uint16_t expectedRegCount);
+
+// ---------------------------------------------------------------------------
+// Writing registers (function 0x10)
+// ---------------------------------------------------------------------------
+
+/// Bytes in a function-0x10 request carrying `regCount` registers:
+/// [addr][0x10][reg-hi][reg-lo][count-hi][count-lo][byte-count][data...][crc x2]
+constexpr size_t writeRequestLen(size_t regCount) { return 9 + 2 * regCount; }
+
+/// A function-0x10 response echoes the address, start register and count.
+constexpr size_t kWriteResponseLen = 8;
+
+/// Builds a function-0x10 write request into `out`.
+///
+/// Returns bytes written, or 0 if `out` is null, `regs` is null, `outCap` is
+/// too small, or `regCount` is 0.
+size_t buildWriteMultiple(uint8_t* out, size_t outCap, uint8_t addr, uint16_t startReg,
+                          const uint16_t* regs, uint16_t regCount);
+
+/// Validates a function-0x10 response.
+///
+/// A conforming slave echoes the start register and count it acted on, so both
+/// are checked: a write that silently landed somewhere else is far worse than
+/// one that failed, and on a probe whose coefficient registers drive every
+/// nutrient reading it would be invisible afterwards.
+Error verifyWriteResponse(const uint8_t* frame, size_t len, uint8_t expectedAddr,
+                          uint16_t expectedStartReg, uint16_t expectedRegCount);
+
+/// Splits an IEEE-754 single into two registers, HIGH WORD FIRST.
+///
+/// ⚠ Word order is not fixed by the Modbus spec — it is a per-vendor choice,
+/// and both orders are common. High-word-first is the more usual reading of
+/// "big-endian", and is what this assumes. The probe's manual does not say.
+///
+/// VERIFY THIS ON HARDWARE before trusting a written coefficient: write a value,
+/// read it back through registersToFloat(), and confirm it round-trips. A
+/// swapped pair does not fail loudly — it produces a wildly wrong but perfectly
+/// well-formed float, which is exactly the kind of error this codebase tries
+/// not to ship. Tracked as S1 in docs/ROADMAP.md.
+void floatToRegisters(float value, uint16_t* outHigh, uint16_t* outLow);
+
+/// Inverse of floatToRegisters, same word-order caveat.
+float registersToFloat(uint16_t high, uint16_t low);
+
+/// Returned by findResponse when the buffer holds no valid response.
+constexpr size_t kNotFound = static_cast<size_t>(-1);
+
+/// Finds where a valid function-0x03 response starts inside a buffer that may
+/// carry leading bytes we did not ask for.
+///
+/// This exists because of the RS485 converter. Auto-flow-control RS485<->TTL
+/// modules key the bus by sensing the TX line, and some of them present the
+/// transmitted bytes back on their own RX. When that happens the buffer holds
+/// our own 8-byte request followed by the real 19-byte reply, and decoding from
+/// offset 0 fails CRC on every single transaction — a failure that looks
+/// exactly like a wiring fault and is intermittent enough to waste a day.
+/// See docs/hardware/npk-7in1-probe.md#converter-selection.
+///
+/// Returns the offset of the first window that passes verifyResponse cleanly,
+/// or kNotFound. Only clean frames match: an exception response or a corrupt
+/// one is deliberately NOT resynced to, so the caller still reports the precise
+/// reason rather than a vague "nothing found". Callers should fall back to
+/// verifying from offset 0 to preserve that diagnosis.
+size_t findResponse(const uint8_t* buf, size_t len, uint8_t expectedAddr,
+                    uint16_t expectedRegCount);
 
 /// Reads big-endian register `index` from a verified response frame.
 /// `index` is zero-based from the first register, not a byte offset.
