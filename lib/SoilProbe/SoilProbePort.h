@@ -3,9 +3,17 @@
 // SoilProbePort — the I/O half of the soil probe driver.
 //
 // This is the only part of the driver that cannot be unit tested on the host,
-// so it is deliberately kept to "write bytes, wait, read bytes" with no
-// decoding logic whatsoever. Everything that could be wrong in an interesting
-// way lives in SoilProbe.h/.cpp and is covered by test/test_soilprobe.
+// so it is deliberately kept to "set direction, write bytes, wait, read bytes"
+// with no decoding logic whatsoever. Everything that could be wrong in an
+// interesting way lives in SoilProbe.h/.cpp and is covered by
+// test/test_soilprobe — including the turnaround delay, which comes from the
+// tested modbus::characterTimeUs() rather than a magic constant here.
+//
+// THE WIRING THIS DRIVES: a bare MAX485 breakout (RO/RE/DE/DI), so the firmware
+// owns bus direction. DE is active-HIGH and RE active-LOW, so tying them
+// together lets one GPIO do both jobs. Grounding RE instead also works and is
+// what the bench rig does; the receiver then stays on through transmit and the
+// reply arrives behind an echo of our own request, which decode() resyncs past.
 //
 // The whole file compiles to nothing when ARDUINO is not defined, which is what
 // keeps `pio test -e native` buildable.
@@ -21,10 +29,13 @@
 
 namespace soil {
 
-/// Default reply window. The probe answers in well under a second, but RS485
-/// converters and SoftwareSerial add latency, so allow a full second rather
+/// Default reply window. The probe answers in well under a second, but the
+/// transceiver and SoftwareSerial add latency, so allow a full second rather
 /// than tight-polling available() and giving up early.
 constexpr uint32_t kDefaultTimeoutMs = 1000;
+
+/// Passed as `deRePin` when the module handles direction itself (auto-flow).
+constexpr int8_t kNoDeRePin = -1;
 
 class Port {
   public:
@@ -32,17 +43,19 @@ class Port {
     /// the bench. Taking Stream rather than a concrete type means the wiring
     /// decision lives in main.cpp, not in the driver.
     ///
-    /// No DE/RE pin: the RS485<->TTL converter is an auto-flow-control module
-    /// that senses the TX line and flips the bus itself.
+    /// `deRePin` drives the MAX485's tied DE/RE lines: HIGH to transmit, LOW to
+    /// receive. Pass kNoDeRePin for an auto-flow module that handles direction
+    /// itself.
     ///
-    /// This is a decision, not an accident. An HW-097 (bare MAX485 breakout,
-    /// DE/RE brought out) was tried first and rejected — direction handling
-    /// would have to live here, and flipping it before the last byte clears
-    /// the shift register silently truncates the request. Reintroducing a bare
-    /// MAX485 reintroduces that bug; prefer a MAX3485 (3.3V native) if you
-    /// ever must.
-    explicit Port(Stream& stream, uint8_t address = kDefaultAddress)
-        : stream_(stream), address_(address) {}
+    /// `baud` is only used to compute the direction-release guard — the port
+    /// never opens the stream, it just needs to know how long a byte takes.
+    explicit Port(Stream& stream, uint8_t address = kDefaultAddress,
+                  int8_t deRePin = kNoDeRePin, uint32_t baud = kBaud)
+        : stream_(stream), address_(address), deRePin_(deRePin), baud_(baud) {}
+
+    /// Configures the direction pin. Call once from setup(), after the stream
+    /// is open. Safe to call when no pin is configured.
+    void begin();
 
     /// Writes per-soil NPK coefficients into the probe.
     ///
@@ -70,8 +83,20 @@ class Port {
     uint8_t address() const { return address_; }
 
   private:
+    /// Enables the driver and disables the receiver, or does nothing when no
+    /// direction pin is configured.
+    void transmitMode();
+
+    /// Returns to receive. Waits one character time first: releasing the driver
+    /// before the final stop bit has left the shift register truncates the
+    /// request on the wire while this code sees a clean send. Busy-waits on
+    /// micros() with yield() — never delay(), which starves the SDK.
+    void receiveMode();
+
     Stream& stream_;
     uint8_t address_;
+    int8_t deRePin_;
+    uint32_t baud_;
 };
 
 } // namespace soil

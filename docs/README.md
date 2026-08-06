@@ -22,7 +22,7 @@ AgroSmart backend.
 - [**4-in-1 water board**](hardware/ph-4in1-module.md) — pH, light, temperature,
   water level. TTL serial, **9600** baud, 5 V.
 - [**7-in-1 soil probe**](hardware/npk-7in1-probe.md) — moisture, temperature, EC,
-  pH, N, P, K. RS485 Modbus RTU, **4800** baud, 4.5–30 V.
+  pH, N, P, K. RS485 Modbus RTU, **9600** baud (its manual says 4800), 4.5–30 V.
 - [**Wiring**](hardware/wiring.md) — pin map, level shifting, power, bring-up order.
 - [**Calibration**](hardware/calibration.md) — pH buffers, temperature
   compensation, NPK coefficient workflow.

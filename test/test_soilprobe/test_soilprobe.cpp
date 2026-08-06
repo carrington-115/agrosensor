@@ -355,6 +355,74 @@ void test_coefficient_write_rejects_small_buffer(void) {
     TEST_ASSERT_EQUAL_size_t(0, soil::buildCoefficientWrite(small, sizeof(small), 1, 1, 1));
 }
 
+// ---------------------------------------------------------------------------
+// The real bus — captured on hardware
+// ---------------------------------------------------------------------------
+//
+// Verbatim from the serial monitor at 9600 baud. RE is tied to GND on this rig,
+// so the MAX485's receiver stays enabled through transmit and the probe's reply
+// arrives behind an echo of our own 8-byte request:
+//
+//   01 03 00 00 00 07 04 08  <- our request, echoed straight back
+//   01 03 0E 00 00 00 00 03 E8 00 00 00 00 00 00 00 00 B1 1E  <- the reply
+//
+// This makes findResponse() load-bearing rather than insurance: without the
+// resync every single transaction fails CRC.
+
+void test_captured_echo_prefixed_frame_decodes(void) {
+    const uint8_t captured[] = {
+        0x01, 0x03, 0x00, 0x00, 0x00, 0x07, 0x04, 0x08,             // echo
+        0x01, 0x03, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x03, 0xE8, 0x00, // reply
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB1, 0x1E,
+    };
+
+    const soil::Reading r = soil::decode(captured, sizeof(captured));
+
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_EQUAL(modbus::Error::None, r.error);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1000.0f, r.conductivity); // 0x03E8
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, r.salinity);       // uS/cm -> dS/m
+}
+
+void test_captured_frame_reports_dry_not_faulty(void) {
+    // EC 1000 with zero N/P/K is what the probe returned in air. Zero nutrients
+    // are a legitimate reading, never an error -- see the dry-soil tests above.
+    const uint8_t captured[] = {
+        0x01, 0x03, 0x00, 0x00, 0x00, 0x07, 0x04, 0x08,
+        0x01, 0x03, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x03, 0xE8, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB1, 0x1E,
+    };
+
+    const soil::Reading r = soil::decode(captured, sizeof(captured));
+
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_EQUAL_UINT16(0, r.nitrogen);
+    TEST_ASSERT_EQUAL_UINT16(0, r.phosphorus);
+    TEST_ASSERT_EQUAL_UINT16(0, r.potassium);
+    TEST_ASSERT_TRUE(r.npkEstimated);
+}
+
+void test_captured_frame_fails_without_resync(void) {
+    // Decoding from offset 0 lands on the echo, which is not a response frame.
+    // This is the failure mode the resync exists to prevent, and it is what the
+    // bench rig produced before findResponse() was in place.
+    const uint8_t captured[] = {
+        0x01, 0x03, 0x00, 0x00, 0x00, 0x07, 0x04, 0x08,
+        0x01, 0x03, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x03, 0xE8, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB1, 0x1E,
+    };
+
+    TEST_ASSERT_EQUAL_size_t(8, modbus::findResponse(captured, sizeof(captured), 0x01, 7));
+    TEST_ASSERT_NOT_EQUAL(modbus::Error::None,
+                          modbus::verifyResponse(captured, soil::kResponseLen, 0x01, 7));
+}
+
+void test_rx_buffer_is_large_enough_for_echo_plus_reply(void) {
+    // 27 bytes came back on the wire. A buffer sized for the reply alone would
+    // truncate the real frame mid-flight and every read would fail.
+    TEST_ASSERT_TRUE(soil::kMaxRxLen >= 27);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
 
@@ -390,6 +458,11 @@ int main(int, char**) {
     RUN_TEST(test_echo_alone_without_response_is_not_a_reading);
     RUN_TEST(test_corrupt_frame_is_still_reported_as_corrupt);
     RUN_TEST(test_frame_complete_gates_the_read_loop);
+
+    RUN_TEST(test_captured_echo_prefixed_frame_decodes);
+    RUN_TEST(test_captured_frame_reports_dry_not_faulty);
+    RUN_TEST(test_captured_frame_fails_without_resync);
+    RUN_TEST(test_rx_buffer_is_large_enough_for_echo_plus_reply);
 
     RUN_TEST(test_coefficient_write_frame_shape);
     RUN_TEST(test_coefficient_write_carries_the_values);

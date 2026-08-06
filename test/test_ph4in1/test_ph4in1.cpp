@@ -225,17 +225,87 @@ void test_negative_temperature_parses(void) {
     TEST_ASSERT_FLOAT_WITHIN(0.001f, -3.5f, r.temperatureC);
 }
 
-// Outside 0–14 points at a parse problem, not an exotic solution.
-void test_implausible_ph_is_flagged(void) {
-    const ph4in1::Reading r = parseStr("pH:99.0");
+// The regression these two tests exist for:
+//
+// This board emits a RAW pH figure — hardware capture shows `PH:37.61` sitting
+// in air. The parser used to test that raw value against 0-14 and clear a
+// `phPlausible` flag; main.cpp gated on that flag, so phWater was NEVER
+// published. The 0-14 judgement belongs after calib::apply(), not here.
+//
+// So a raw value above 14 must survive parsing intact.
+void test_raw_ph_above_14_is_kept_not_rejected(void) {
+    const ph4in1::Reading r = parseStr("PH:37.61");
     TEST_ASSERT_TRUE(r.hasPh);
-    TEST_ASSERT_FALSE(r.phPlausible);
+    TEST_ASSERT_TRUE(r.phRawSane);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 37.61f, r.ph);
 }
 
-void test_plausible_ph_is_accepted(void) {
-    TEST_ASSERT_TRUE(parseStr("pH:7.02").phPlausible);
-    TEST_ASSERT_TRUE(parseStr("pH:0.0").phPlausible);
-    TEST_ASSERT_TRUE(parseStr("pH:14.0").phPlausible);
+void test_ordinary_raw_ph_values_are_sane(void) {
+    TEST_ASSERT_TRUE(parseStr("pH:7.02").phRawSane);
+    TEST_ASSERT_TRUE(parseStr("pH:0.0").phRawSane);
+    TEST_ASSERT_TRUE(parseStr("pH:14.0").phRawSane);
+    TEST_ASSERT_TRUE(parseStr("pH:120.5").phRawSane);
+}
+
+void test_absurd_raw_ph_is_still_rejected(void) {
+    // The sanity bound is wide, not absent: a value this far out is a corrupt
+    // line, not a raw scale.
+    TEST_ASSERT_FALSE(parseStr("pH:99999.0").phRawSane);
+    TEST_ASSERT_FALSE(parseStr("pH:-99999.0").phRawSane);
+}
+
+// ---------------------------------------------------------------------------
+// The real board — captured on hardware
+// ---------------------------------------------------------------------------
+//
+// Verbatim from the serial monitor, irregular spacing and trailing comma and
+// all:
+//
+//     PH:37.61, W: 0, L: 108, T:  28,
+//
+// This settles Phase B for the field layout: the board emits LABELLED text, not
+// positional CSV, so CsvLayout's guessed column order never applies to it.
+
+void test_captured_line_parses_all_four_fields(void) {
+    const ph4in1::Reading r = parseStr("PH:37.61, W: 0, L: 108, T:  28,");
+
+    TEST_ASSERT_TRUE(r.valid);
+    TEST_ASSERT_EQUAL(ph4in1::Format::Labelled, r.format);
+    TEST_ASSERT_EQUAL(ph4in1::ParseError::None, r.error);
+    TEST_ASSERT_EQUAL_UINT8(4, r.fieldCount);
+
+    TEST_ASSERT_TRUE(r.hasPh);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 37.61f, r.ph);   // RAW, not a pH
+
+    TEST_ASSERT_TRUE(r.hasWaterLevel);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, r.waterLevel);
+
+    TEST_ASSERT_TRUE(r.hasLight);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 108.0f, r.light);
+
+    TEST_ASSERT_TRUE(r.hasTemperature);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 28.0f, r.temperatureC);
+}
+
+void test_captured_line_tolerates_varying_spacing(void) {
+    // The board pads numbers to a fixed width, so the gap after a label varies
+    // with magnitude. Every one of these appeared in the same capture.
+    const ph4in1::Reading a = parseStr("PH:37.61, W: 0, L:  90, T:  28,");
+    const ph4in1::Reading b = parseStr("PH:37.61, W: 0, L: 108, T:  28,");
+
+    TEST_ASSERT_EQUAL_UINT8(4, a.fieldCount);
+    TEST_ASSERT_EQUAL_UINT8(4, b.fieldCount);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 90.0f, a.light);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 108.0f, b.light);
+}
+
+void test_captured_line_single_letter_labels_map_correctly(void) {
+    // W/L/T are single letters and the alias table is longest-first, so this
+    // pins down that W is water level and L is light -- not the reverse.
+    const ph4in1::Reading r = parseStr("PH:1.0, W: 2, L: 3, T: 4,");
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 2.0f, r.waterLevel);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.0f, r.light);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 4.0f, r.temperatureC);
 }
 
 void test_label_with_no_number_is_not_a_reading(void) {
@@ -362,8 +432,13 @@ int main(int, char**) {
     RUN_TEST(test_partial_line_reports_only_present_fields);
     RUN_TEST(test_unrecognised_labels_are_skipped_not_fatal);
     RUN_TEST(test_negative_temperature_parses);
-    RUN_TEST(test_implausible_ph_is_flagged);
-    RUN_TEST(test_plausible_ph_is_accepted);
+    RUN_TEST(test_raw_ph_above_14_is_kept_not_rejected);
+    RUN_TEST(test_ordinary_raw_ph_values_are_sane);
+    RUN_TEST(test_absurd_raw_ph_is_still_rejected);
+
+    RUN_TEST(test_captured_line_parses_all_four_fields);
+    RUN_TEST(test_captured_line_tolerates_varying_spacing);
+    RUN_TEST(test_captured_line_single_letter_labels_map_correctly);
     RUN_TEST(test_label_with_no_number_is_not_a_reading);
 
     RUN_TEST(test_parses_csv_with_default_layout);

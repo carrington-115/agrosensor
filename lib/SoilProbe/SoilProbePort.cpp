@@ -6,6 +6,39 @@
 
 namespace soil {
 
+void Port::begin() {
+    if (deRePin_ < 0) {
+        return;
+    }
+    pinMode(deRePin_, OUTPUT);
+    digitalWrite(deRePin_, LOW); // receive is the safe resting state
+}
+
+void Port::transmitMode() {
+    if (deRePin_ < 0) {
+        return;
+    }
+    digitalWrite(deRePin_, HIGH);
+    delayMicroseconds(50); // let the transceiver settle before the first bit
+}
+
+void Port::receiveMode() {
+    if (deRePin_ < 0) {
+        return;
+    }
+
+    // Hold the driver until the last byte has fully cleared the wire. The guard
+    // is computed from the baud rate rather than guessed, because too short
+    // truncates every request and too long only costs microseconds.
+    const uint32_t guardUs = modbus::characterTimeUs(baud_);
+    const uint32_t start = micros();
+    while (micros() - start < guardUs) {
+        yield(); // never delay() — the SDK must run to service WiFi
+    }
+
+    digitalWrite(deRePin_, LOW);
+}
+
 Reading Port::poll(uint32_t timeoutMs) {
     // Drop anything left over from a previous transaction or from line noise.
     // Without this, a stale byte shifts the whole frame and every subsequent
@@ -22,8 +55,10 @@ Reading Port::poll(uint32_t timeoutMs) {
         return r;
     }
 
+    transmitMode();
     stream_.write(request, reqLen);
     stream_.flush(); // block until the request is actually on the wire
+    receiveMode();
 
     // Sized for a converter that echoes the request ahead of the reply. Stopping
     // at kResponseLen would truncate the real frame in that case; decode()
@@ -63,8 +98,10 @@ modbus::Error Port::writeCoefficients(float nitrogen, float phosphorus, float po
         return modbus::Error::TooShort;
     }
 
+    transmitMode();
     stream_.write(request, reqLen);
     stream_.flush();
+    receiveMode();
 
     // The echo case applies here too: read enough for the request to come back
     // in front of the 8-byte acknowledgement.

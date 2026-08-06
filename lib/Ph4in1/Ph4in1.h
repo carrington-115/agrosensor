@@ -3,30 +3,24 @@
 // Ph4in1 — field parser for the 4-in-1 water board (pH, light, temperature,
 // water level) that streams TTL serial at 9600 baud, 8N1.
 //
-// *** THE WIRE FORMAT IS NOT DOCUMENTED BY THE VENDOR. ***
+// The vendor does not document the wire format. It was established on hardware
+// and is recorded in docs/hardware/ph-4in1-protocol.md:
 //
-// The board has an onboard MCU that reads all four raw sensors, converts them,
-// and emits the results as serial text — so we consume pre-processed values
-// rather than electrode millivolts. What that text actually looks like is
-// unknown until Phase B (see docs/hardware/ph-4in1-protocol.md), so this module
-// is built in two halves with very different confidence levels:
+//     PH:37.61, W: 0, L: 108, T:  28,
 //
-//   LineAssembler  — framing. Format-independent, fully implemented, fully
-//                    tested. Correct regardless of what Phase B finds.
+// LABELLED ASCII, newline-terminated, free-running at ~3 Hz. The labelled path
+// below handles it and is order-independent, so the CSV path — whose column
+// order could only ever be a guess — is not used by this board. It stays for a
+// revision that might emit bare CSV.
 //
-//   parse() below   — field extraction. Handles the two shapes these boards
-//                    almost always use: labelled ("pH:7.02 T:24.8") and bare
-//                    positional CSV ("7.02,24.8,780,63"). The labelled path is
-//                    order-independent and should survive Phase B untouched.
-//                    The CSV path CANNOT know which column is which, so its
-//                    column order is a caller-supplied CsvLayout whose defaults
-//                    are a GUESS. Confirm them in Phase B before trusting any
-//                    CSV reading.
+// *** THE `PH` FIELD IS RAW, NOT A pH. *** The board reported 37.61 sitting in
+// air. calib::apply() maps it onto the real 0-14 scale; the range check belongs
+// AFTER that, in main.cpp. Checking the raw value here against 0-14 is a bug
+// this module shipped with, and it meant phWater was never published at all.
 //
-// Phase B procedure: flash env:sniffer, dump the raw stream, perturb each
-// channel physically (cover the LDR, dip the probe, bridge the level traces),
-// note which field moves, then set CsvLayout accordingly or delete it if the
-// board turns out to emit labels.
+// The board has an onboard MCU that reads all four raw sensors and emits
+// converted results, so we consume pre-processed values rather than electrode
+// millivolts.
 //
 // See docs/modules/Ph4in1.md.
 
@@ -38,13 +32,25 @@
 
 namespace ph4in1 {
 
-/// Fixed bus parameters. Note 9600 — the soil probe runs at 4800.
+/// Fixed bus parameters. The soil probe also runs at 9600 — its manual says
+/// 4800, but the device does not.
 constexpr uint32_t kBaud = 9600;
 
-/// Widest plausible pH. Values outside this are almost certainly a parse error
-/// rather than a real measurement.
+/// The real pH scale. Applied to the value AFTER calibration, in main.cpp —
+/// not to the board's raw output, which is not on this scale at all.
 constexpr float kPhMin = 0.0f;
 constexpr float kPhMax = 14.0f;
+
+/// Sanity bound on the board's RAW pH field.
+///
+/// Deliberately wide. Hardware capture shows this board emitting `PH:37.61`
+/// sitting in air — a raw figure that calibration maps onto the real scale, not
+/// a pH of 37. An earlier version of this file checked the raw value against
+/// 0–14, which rejected every reading the board actually produces and meant
+/// `phWater` was never published at all. This bound exists only to catch
+/// garbage from a corrupt line, so it must stay far wider than any plausible
+/// raw reading.
+constexpr float kRawPhMax = 1000.0f;
 
 /// Maximum comma-separated values read from one line.
 constexpr size_t kMaxCsvFields = 8;
@@ -71,10 +77,10 @@ Format detectFormat(const char* line, size_t len);
 
 /// Column positions for the CSV path, zero-based. -1 means "not present".
 ///
-/// *** THESE DEFAULTS ARE A GUESS, NOT A SPECIFICATION. *** They follow the
-/// order the channels are listed in the vendor's own product description, which
-/// is suggestive but not authoritative. Confirm each one in Phase B by moving
-/// one channel at a time.
+/// NOT USED BY THE BOARD IN HAND, which emits labelled lines. Kept for a
+/// revision that emits bare CSV — and if one turns up, these defaults are still
+/// a GUESS. Confirm each column by perturbing one channel at a time before
+/// trusting any CSV reading.
 struct CsvLayout {
     int8_t phIndex = 0;
     int8_t temperatureIndex = 1;
@@ -85,6 +91,11 @@ struct CsvLayout {
 };
 
 struct Reading {
+    /// The board's RAW pH field, exactly as emitted — NOT a pH value.
+    ///
+    /// Hardware capture shows ~37.6 in air. calib::apply() maps this onto the
+    /// real 0–14 scale; until a two-point calibration is loaded, this number
+    /// means nothing on its own. See docs/hardware/calibration.md.
     float ph = 0.0f;
     float temperatureC = 0.0f;
     float light = 0.0f;      ///< relative/raw LDR value, NOT calibrated lux
@@ -97,9 +108,13 @@ struct Reading {
     bool hasLight = false;
     bool hasWaterLevel = false;
 
-    /// False when pH parsed but fell outside 0–14, which points at a parse
-    /// problem rather than an unusual solution.
-    bool phPlausible = false;
+    /// False when the RAW pH field is not a finite, sanely-bounded number —
+    /// i.e. a corrupt line, not an unusual solution.
+    ///
+    /// This is NOT "the pH is in range". The raw value is not on the pH scale,
+    /// so that judgement cannot be made here; it belongs after calibration, and
+    /// main.cpp makes it there against kPhMin/kPhMax.
+    bool phRawSane = false;
 
     /// True when at least one field was extracted.
     bool valid = false;

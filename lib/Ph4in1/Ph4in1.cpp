@@ -68,7 +68,11 @@ void assign(Reading& r, Field f, float v) {
         case Field::Ph:
             r.ph = v;
             r.hasPh = true;
-            r.phPlausible = (v >= kPhMin && v <= kPhMax);
+            // Sanity only, NOT a pH-range check: the board emits a raw figure
+            // (~37.6 in air) that calibration maps onto the 0-14 scale. Testing
+            // the raw value against 0-14 here rejected every real reading.
+            // v != v catches NaN without pulling in <math.h>.
+            r.phRawSane = (v == v) && (v > -kRawPhMax) && (v < kRawPhMax);
             break;
         case Field::Temperature:
             r.temperatureC = v;

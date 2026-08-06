@@ -392,6 +392,36 @@ void test_float_to_registers_null_does_not_crash(void) {
     modbus::floatToRegisters(1.0f, nullptr, &hi);
 }
 
+// ---------------------------------------------------------------------------
+// RS485 direction-release guard
+// ---------------------------------------------------------------------------
+
+void test_character_time_known_rates(void) {
+    // 10 bits per 8N1 character: 1 start + 8 data + 1 stop.
+    TEST_ASSERT_EQUAL_UINT32(1042, modbus::characterTimeUs(9600));  // 10/9600 s
+    TEST_ASSERT_EQUAL_UINT32(2084, modbus::characterTimeUs(4800));
+    TEST_ASSERT_EQUAL_UINT32(87, modbus::characterTimeUs(115200));
+}
+
+void test_character_time_rounds_up(void) {
+    // Erring long costs microseconds; erring short releases the driver before
+    // the last stop bit and truncates the request on the wire.
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(10UL * 1000000UL / 9600,
+                                        modbus::characterTimeUs(9600));
+}
+
+void test_character_time_falls_as_baud_rises(void) {
+    TEST_ASSERT_TRUE(modbus::characterTimeUs(9600) < modbus::characterTimeUs(4800));
+    TEST_ASSERT_TRUE(modbus::characterTimeUs(115200) < modbus::characterTimeUs(9600));
+}
+
+void test_character_time_never_zero_or_dividing_by_zero(void) {
+    // A zero guard would mean releasing DE immediately, which is the bug this
+    // function exists to prevent.
+    TEST_ASSERT_TRUE(modbus::characterTimeUs(0) > 0);
+    TEST_ASSERT_TRUE(modbus::characterTimeUs(1000000) > 0);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
 
@@ -433,6 +463,11 @@ int main(int, char**) {
     RUN_TEST(test_verify_write_rejects_bad_crc);
     RUN_TEST(test_verify_write_reports_exception_not_length_error);
     RUN_TEST(test_verify_write_rejects_wrong_function);
+
+    RUN_TEST(test_character_time_known_rates);
+    RUN_TEST(test_character_time_rounds_up);
+    RUN_TEST(test_character_time_falls_as_baud_rises);
+    RUN_TEST(test_character_time_never_zero_or_dividing_by_zero);
 
     RUN_TEST(test_float_register_round_trip);
     RUN_TEST(test_float_packs_high_word_first);

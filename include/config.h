@@ -42,22 +42,41 @@
 #define PIN_PH4IN1_RX D5 // GPIO14, receives the board's TX (via divider)
 #define PIN_PH4IN1_TX D6 // GPIO12, drives the board's RX
 
-// 7-in-1 soil probe via RS485<->TTL converter — Modbus RTU, 4800 baud.
+// 7-in-1 soil probe via a bare MAX485 — Modbus RTU, 9600 baud.
 //
-// The converter is an AUTO-FLOW-CONTROL RS485<->TTL module: 5V, and only
-// VCC/GND/TXD/RXD on the MCU side. It senses the TX line and flips the bus
-// itself, so there is no DE/RE pin to manage and no GPIO spent on one.
+// The module is a BARE MAX485 BREAKOUT with RO/RE/DE/DI brought out, so the
+// firmware owns bus direction. Confirmed on hardware; an earlier revision of
+// this file claimed an auto-flow module with no DE/RE, and with nothing driving
+// DE the transceiver's driver never turned on and the probe never answered a
+// single request. See docs/hardware/npk-7in1-probe.md.
 //
-// An HW-097 (bare MAX485 breakout) was tried first and rejected: 5V-only logic
-// with DE/RE brought out, which means the firmware has to drive direction and
-// release it on exactly the right byte. Flipping before the last byte clears
-// the shift register truncates the request silently. See
-// docs/hardware/npk-7in1-probe.md for the full decision.
+// Being a 5V part, its RO output needs a divider into D7 (1k series, 2k to GND).
+#define PIN_SOIL_RX D7 // GPIO13, receives the module's RO (via divider)
+#define PIN_SOIL_TX D1 // GPIO5, drives the module's DI (3V3 direct, no divider)
+
+// Bus direction control. Comment out for an auto-flow module — the direction
+// handling then compiles out entirely and nothing else changes.
 //
-// Being a 5V part, its TXD still needs the divider into D7 — that requirement
-// did not go away with the DE/RE pin.
-#define PIN_SOIL_RX D7 // GPIO13, receives the converter's TX (via divider)
-#define PIN_SOIL_TX D1 // GPIO5, drives the converter's RX (3V3 direct, no divider)
+// D0/GPIO16 is the only sensible choice left: it cannot be a SoftwareSerial RX
+// pin (no interrupt) but is fine as a plain output, and unlike D3/D4/D8 it has
+// no boot-strap role to conflict with.
+//
+// WIRING: tie RE and DE together and drive both from this pin — DE is
+// active-HIGH and RE active-LOW, so one line does both jobs (HIGH = transmit,
+// LOW = receive). Fit a 10k pulldown to GND so the module cannot drive the bus
+// while the ESP8266 is resetting and its pins are still inputs.
+//
+// Grounding RE instead (receiver always on) also works, and is what the bench
+// rig does — the driver tolerates either, because the reply is located by CRC
+// rather than by position. See PIN_SOIL_RE_GROUNDED below.
+#define PIN_SOIL_DE_RE D0 // GPIO16
+
+// Set to 1 when RE is wired to GND rather than to PIN_SOIL_DE_RE.
+//
+// The receiver then stays enabled through transmit, so the probe's reply is
+// preceded by an echo of our own request. modbus::findResponse() skips it —
+// this flag exists only to size the read buffer and to document the wiring.
+#define PIN_SOIL_RE_GROUNDED 1
 
 // Water-level trace power gate. The interleaved-trace sensor electrolyses and
 // corrodes under continuous bias, so it is powered only while sampling.
