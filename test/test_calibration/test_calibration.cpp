@@ -149,6 +149,40 @@ void test_compensation_guards_bad_input(void) {
 }
 
 // ---------------------------------------------------------------------------
+// The 4-in-1's raw pH, end to end
+// ---------------------------------------------------------------------------
+//
+// The board emits a raw figure, not a pH — hardware capture shows ~37.6 in air.
+// These assert the pipeline main.cpp now runs: calibrate the raw value FIRST,
+// then judge whether the result is on the 0-14 scale. Doing it the other way
+// round rejected every real reading and phWater was never published.
+
+void test_raw_board_value_calibrates_into_the_ph_scale(void) {
+    // Two buffers, as the board reads them: raw 37.61 in pH 7.00, raw 21.4 in
+    // pH 4.01. Numbers chosen so the fit is checkable by hand.
+    const calib::Point buffer7{37.61f, 7.00f};
+    const calib::Point buffer4{21.40f, 4.01f};
+    const calib::Linear fit = calib::fitTwoPoint(buffer7, buffer4);
+
+    TEST_ASSERT_TRUE(fit.valid);
+
+    // The raw reading that used to be discarded now lands on its buffer value.
+    const float ph = calib::apply(fit, 37.61f);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 7.00f, ph);
+    TEST_ASSERT_TRUE(ph >= 0.0f && ph <= 14.0f);   // publishable
+}
+
+void test_uncalibrated_raw_value_stays_out_of_range(void) {
+    // With an identity fit the raw number passes through unchanged, so the
+    // range check in main.cpp still omits phWater. That is correct: 37.61 is
+    // not a pH. The point is that the SAME code path starts publishing the
+    // moment a real calibration is loaded.
+    const float ph = calib::apply(calib::identity(), 37.61f);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 37.61f, ph);
+    TEST_ASSERT_FALSE(ph >= 0.0f && ph <= 14.0f);
+}
+
+// ---------------------------------------------------------------------------
 // Soil nutrients — EC -> mg/kg least squares
 // ---------------------------------------------------------------------------
 
@@ -367,6 +401,9 @@ int main(int, char**) {
     RUN_TEST(test_compensation_symmetric_on_alkaline_side);
     RUN_TEST(test_compensation_honours_custom_assumed_temp);
     RUN_TEST(test_compensation_guards_bad_input);
+
+    RUN_TEST(test_raw_board_value_calibrates_into_the_ph_scale);
+    RUN_TEST(test_uncalibrated_raw_value_stays_out_of_range);
 
     RUN_TEST(test_identity_nutrient_passes_ec_through);
     RUN_TEST(test_fit_nutrient_recovers_a_known_line);

@@ -2,15 +2,67 @@
 
 # 4-in-1 Serial Protocol — Phase B findings
 
-> **STATUS: NOT YET DETERMINED.**
->
-> This document is a template. The vendor does not document the 4-in-1 board's
-> serial output format, and it cannot be inferred from the datasheet. Until it is
-> filled in, `lib/Ph4in1`'s field parser is provisional and its CSV column order
-> is **a guess**.
->
-> Everything downstream of this — trustworthy `phWater`, `sunlight` and
-> `waterLevel` values in telemetry — is blocked on it.
+> **STATUS: FORMAT CONFIRMED ON HARDWARE.** One question remains open — the
+> water-level power gate, see [Open questions](#open-questions).
+
+## The format
+
+The board free-runs, emitting one newline-terminated **labelled ASCII** line
+roughly three times per second at **9600 8N1**:
+
+```
+PH:37.61, W: 0, L: 108, T:  28,
+```
+
+| Label | Channel | Observed | Notes |
+|---|---|---|---|
+| `PH` | water pH | `37.61` | **RAW, not a pH.** See below |
+| `W` | water level | `0` | `0` with nothing in contact |
+| `L` | light | `90`–`108` | relative, moves with ambient light |
+| `T` | temperature | `28` | °C, integer, matched room temperature |
+
+Numbers are space-padded to a fixed width, so the gap after a label varies with
+magnitude — `L: 90` and `L: 108`. Every line carries a trailing comma. The parser
+is whitespace- and separator-tolerant, so none of this needs special handling.
+
+### ⚠ `PH` is a raw value, not a pH
+
+The board reported `37.61` sitting in open air. That is not a pH — it is the
+board's raw scale, and `calib::apply()` exists to map it onto 0–14 via a
+two-point calibration.
+
+**This caused a real bug.** `lib/Ph4in1` used to check the raw value against
+0–14 and clear a `phPlausible` flag; `main.cpp` gated on that flag, so `phWater`
+was **never published at all**. The range check now happens in `buildSnapshot()`
+*after* calibration, where it means something. `test_ph4in1` has the captured
+line as a regression, and `Ph4in1::Reading::ph` is documented as raw.
+
+Until a two-point calibration is loaded and stored, `phWater` is correctly
+absent from telemetry — an uncalibrated raw number is not a pH.
+
+### What this settles
+
+- **Labelled, not CSV.** `CsvLayout`'s guessed column order never applies to this
+  board. The CSV path stays for a possible other revision, but it is not in use.
+- **Free-running.** Nothing needs to be transmitted to it, so D6/TX is not
+  load-bearing for this board.
+- **`PH4IN1_SELF_COMPENSATES = 0` is right.** A board emitting an uncalibrated
+  raw figure is not applying Nernst compensation to it, so the firmware's
+  calibrate-then-compensate order stands.
+
+### Open questions
+
+- **Does `PIN_WATER_LEVEL_POWER` (D2) do anything?** `W: 0` is equally consistent
+  with "the gate works and there is no water" and "the 4-in-1's onboard MCU owns
+  that rail and D2 is inert". Settle it by wetting the level sensor and comparing
+  `W` with D2 high versus low.
+
+---
+
+## Original procedure
+
+Kept for the next undocumented board. The steps below are how the above was
+established.
 
 ---
 

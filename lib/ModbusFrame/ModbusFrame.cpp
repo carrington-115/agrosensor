@@ -199,6 +199,14 @@ float registersToFloat(uint16_t high, uint16_t low) {
     return value;
 }
 
+uint32_t characterTimeUs(uint32_t baud) {
+    if (baud == 0) {
+        return 10000; // 10 ms — safe for anything down to 1200 baud
+    }
+    // Round up: erring long costs microseconds, erring short corrupts the frame.
+    return (10UL * 1000000UL + baud - 1) / baud;
+}
+
 size_t findResponse(const uint8_t* buf, size_t len, uint8_t expectedAddr,
                     uint16_t expectedRegCount) {
     if (buf == nullptr) {

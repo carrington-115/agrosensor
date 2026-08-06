@@ -4,7 +4,7 @@ Field-node firmware for the **AgroSmart** precision-agriculture system. A NodeMC
 ESP-12E (ESP8266) samples a water sensor board and a soil probe, applies
 calibration and temperature compensation, and publishes readings as versioned JSON.
 
-[![tests](https://img.shields.io/badge/tests-194%20passing-brightgreen)](test/README)
+[![tests](https://img.shields.io/badge/tests-208%20passing-brightgreen)](test/README)
 [![firmware](https://img.shields.io/badge/firmware-MIT-blue)](LICENSE)
 [![docs](https://img.shields.io/badge/docs-CC%20BY%204.0-lightgrey)](LICENSE-docs)
 
@@ -27,10 +27,11 @@ swapped A/B differential lines can destroy the device.
 | Device | Interface | Provides |
 |---|---|---|
 | 4-in-1 water board | TTL UART, **9600** 8N1, 5 V | water pH, light, temperature, water level |
-| 7-in-1 soil probe | RS485 Modbus RTU, **4800** 8N1, 4.5–30 V | moisture, soil temp, EC, soil pH, N, P, K |
+| 7-in-1 soil probe | RS485 Modbus RTU, **9600** 8N1, 4.5–30 V | moisture, soil temp, EC, soil pH, N, P, K |
 
-The two boards run at **different baud rates**. Getting them the wrong way round
-is the single most common cause of a sensor that appears dead.
+Both run at 9600 — **the soil probe's manual says 4800, and the device in hand
+does not.** Confirmed by sweeping on hardware. Sweep the baud before suspecting
+anything else if a probe is silent.
 
 ### Pin map
 
@@ -38,18 +39,21 @@ is the single most common cause of a sensor that appears dead.
 |---|---|---|---|
 | 4-in-1 RX (← board TX) | D5 | 14 | 9600, **via divider** |
 | 4-in-1 TX (→ board RX) | D6 | 12 | |
-| Soil probe RX (← converter TXD) | D7 | 13 | 4800, **via divider** |
-| Soil probe TX (→ converter RXD) | D1 | 5 | 3.3 V direct |
+| Soil probe RX (← MAX485 RO) | D7 | 13 | 9600, **via divider** |
+| Soil probe TX (→ MAX485 DI) | D1 | 5 | 3.3 V direct |
+| Soil bus direction (→ DE/RE) | D0 | 16 | + 10 kΩ pulldown |
 | Water-level power gate | D2 | 4 | duty-cycled to prevent trace corrosion |
 | Debug + flashing | — | 1/3 | UART0 on USB, 115200 |
 
 Both sensors run on `SoftwareSerial`, which is comfortable at these rates and
 leaves **UART0 on USB for logging throughout** — no `Serial.swap()`, no external
-USB-TTL adapter, no boot-strap-pin risk on D8. There is no DE/RE pin because the
-RS485 converter is an **auto-flow-control module** — an HW-097 (bare MAX485) was
-tried first and rejected, which
-[`docs/hardware/npk-7in1-probe.md`](docs/hardware/npk-7in1-probe.md#converter-selection)
-explains. It is still a 5 V part, so its TXD keeps the divider.
+USB-TTL adapter, no boot-strap-pin risk on D8.
+
+The RS485 module is a **bare MAX485**, so the firmware drives bus direction on
+D0 — DE and RE tied together, HIGH to transmit, LOW to receive. Leave DE
+undriven and the transceiver's driver never turns on, the request never reaches
+the bus, and the probe is silent at every baud rate. See
+[`docs/hardware/npk-7in1-probe.md`](docs/hardware/npk-7in1-probe.md#converter-selection).
 
 ---
 

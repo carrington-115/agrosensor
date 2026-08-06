@@ -37,7 +37,8 @@ labels: hardware
 **`[framing]` counters:** lines=___ discarded=___ overflows=___
 
 > A climbing `discarded` count with `lines=0` almost always means a baud mismatch,
-> not a code fault. The 4-in-1 runs at 9600; the soil probe at 4800.
+> not a code fault. Both run at 9600 — note the soil probe's manual says 4800,
+> but the device in hand does not.
 
 ## Raw frame, if you have one
 

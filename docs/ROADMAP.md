@@ -34,7 +34,9 @@ manual rather than from a measurement.
 | Item | Where |
 |---|---|
 | Register decode, engineering units, both vendor bugs | `lib/SoilProbe/SoilProbe.cpp`, `test/test_soilprobe` |
-| Echo-tolerant frame resync (auto-flow converters may loop the request back) | `modbus::findResponse`, `test/test_modbus` |
+| Echo-tolerant frame resync — **load-bearing**, since RE is grounded and the receiver hears our own request | `modbus::findResponse`, `test/test_modbus` |
+| RS485 bus direction control (bare MAX485), with a computed turnaround guard | `PIN_SOIL_DE_RE`, `soil::Port::receiveMode()`, `modbus::characterTimeUs()` |
+| Baud rate corrected 4800 → **9600**, confirmed on hardware against a manual that says 4800 | `soil::kBaud` |
 | Modbus function `0x10` writes + IEEE-754 register packing | `lib/ModbusFrame`, `test/test_modbus` |
 | EC→nutrient least-squares fit | `calib::fitNutrient`, `test/test_calibration` |
 | Calibration persistence across reflash | `lib/Calibration/CalibrationStore.*` |
@@ -44,7 +46,7 @@ manual rather than from a measurement.
 
 | # | Gap | Cost |
 |---|---|---|
-| S1 | **Decode never cross-checked against real hardware.** The register map, the 19-byte response length and the signed-temperature handling all come from the vendor manual | A wrong offset produces confident, plausible numbers. This is the single highest-value outstanding verification |
+| S1 | **The register map is very likely wrong.** The probe answers and the CRC verifies, but the values do not look like measurements: `moisture 0, temp 0, EC 1000, pH 0, N 0, P 0, K 0`. Temperature reads 0.0 °C while the 4-in-1 in the same room reads 28 °C, and EC 1000 with all-zero N/P/K is self-contradictory since the probe derives NPK *from* EC | **Highest-value outstanding work.** Sweep candidate blocks (`0x0000`, `0x0006`, `0x0012`, `0x001E`) while warming and wetting the probe, and see which registers actually move. A reference implementation for the same class of probe reads N/P/K at `0x001E`–`0x0020`, so at least two maps exist in the wild. Until this is settled, nothing about the decode is verified |
 | S2 | **No on-node calibration entry.** `fitNutrient` and `fitTwoPoint` exist and are tested, but nothing on the device can feed them lab pairs or buffer readings — they can only be driven from a host | Calibration is implementable but not yet *operable* in the field |
 | S3 | **No slave-address configuration.** `kDefaultAddress` is fixed at `0x01` | Fine for one probe; blocks ever bussing several |
 | S4 | Salinity/TDS registers `0x0007`/`0x0008` unread | Deliberate — the manual marks them "reference only", and salinity is derived from EC instead. Recorded so it is not mistaken for an oversight |
@@ -77,24 +79,31 @@ manual rather than from a measurement.
 
 ---
 
-## Phase B — still blocked on hardware
+## Phase B — format confirmed
 
-The 4-in-1 board's serial format is undocumented, and three things stay
-provisional until it is on the bench:
+The 4-in-1's wire format was established on hardware:
+`PH:37.61, W: 0, L: 108, T:  28,` — labelled ASCII, free-running at ~3 Hz, 9600
+8N1. Full findings in [`hardware/ph-4in1-protocol.md`](hardware/ph-4in1-protocol.md).
 
-- **CSV column order is a guess.** `ph4in1::CsvLayout` defaults are explicitly
-  labelled as such in `src/main.cpp`, with `expectedCount == 0` so exploration is
-  not blocked by a count check.
-- **`PH4IN1_SELF_COMPENSATES` is an unverified default.** If the board already
-  temperature-compensates its pH and we compensate again, the error doubles
-  rather than cancels. `docs/hardware/ph-4in1-protocol.md` has the procedure to
-  settle it.
-- **The water-level power gate may be a no-op.** If the board's onboard MCU owns
-  that sensor's supply rail, `PIN_WATER_LEVEL_POWER` does nothing and the whole
-  board has to be duty-cycled instead.
+**Settled:**
 
-`LineAssembler` is format-independent, so framing is complete and permanent
-regardless of how Phase B lands.
+- **Labelled, not CSV.** `CsvLayout`'s guessed column order never applies to this
+  board. The CSV path stays for a possible other revision.
+- **`PH` is a RAW value, not a pH** (37.61 in air). This exposed a real defect:
+  the parser checked the raw value against 0–14 and `main.cpp` gated on the
+  result, so `phWater` was never published. The range check now runs after
+  `calib::apply()`.
+- **`PH4IN1_SELF_COMPENSATES = 0` is correct.** A board emitting an uncalibrated
+  raw figure is not applying Nernst compensation to it.
+
+**Still open:**
+
+- **Does `PIN_WATER_LEVEL_POWER` (D2) do anything?** `W: 0` is equally consistent
+  with a working gate and no water, or an inert pin because the board's MCU owns
+  that rail. Wet the sensor and compare `W` with D2 high versus low.
+- **Water pH stays absent from telemetry until a two-point calibration is stored**
+  — correct, since a raw 37.61 is not a pH, but it means `phWater` is not yet
+  usable end to end.
 
 ---
 

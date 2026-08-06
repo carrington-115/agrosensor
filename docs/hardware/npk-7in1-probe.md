@@ -5,12 +5,16 @@
 Industrial 5-pin soil probe. 316L stainless pins, 68 mm, ABS + epoxy sealed to
 IP68, 2 m cable, 4.5–30 V DC supply.
 
-**Interface:** RS485, Modbus RTU, **4800 baud**, 8N1, default slave address
-`0x01`. Driven through an **auto-flow-control RS485↔TTL converter** (5 V, no
-DE/RE pin) — see [converter selection](#converter-selection).
+**Interface:** RS485, Modbus RTU, **9600 baud**, 8N1, default slave address
+`0x01`. Driven through a **bare MAX485** breakout — see
+[converter selection](#converter-selection).
 
-Note the baud rate. The [4-in-1 board](ph-4in1-module.md) runs at **9600**;
-getting these the wrong way round is the most common cause of a silent sensor.
+> **⚠ The manual says 4800. The device answers at 9600.**
+>
+> A bench sweep found the unit in hand responds only at 9600; 4800 produced
+> nothing at all. Both rates are in circulation for these probes — the manual
+> describes a different firmware revision. If a future probe is silent, sweep
+> the baud rate before suspecting anything else.
 
 ---
 
@@ -122,10 +126,12 @@ so replies don't collide.
 
 - **⚠ Watch polarity** on both power and the A/B differential pair. The manual
   explicitly warns that wrong wiring can **destroy the device**.
-- Use an **auto-flow-control RS485↔TTL converter** — see
-  [converter selection](#converter-selection) below for why.
-- The converter is a **5 V** part. The ESP8266 is **not** 5 V tolerant, so its
-  TXD still needs a divider into D7 — see [`wiring.md`](wiring.md).
+- The module is a **bare MAX485** — the firmware must drive DE/RE or the probe
+  never answers. See [converter selection](#converter-selection) below.
+- It is a **5 V** part. The ESP8266 is **not** 5 V tolerant, so RO needs a
+  divider into D7 — see [`wiring.md`](wiring.md).
+- **Tie all grounds**, including the probe supply's negative. RS485 is
+  differential but not ground-free.
 - Insert the pins **fully** into the soil. Don't force them into stony or hard
   ground, and never pull the probe out by the cable.
 - Allow **up to 5 minutes** stabilisation after insertion. Readings inside that
@@ -141,29 +147,35 @@ The probe speaks RS485; the ESP8266 speaks TTL UART. Something has to sit
 between them, and the choice of *what* is the one hardware decision that reaches
 into the firmware.
 
-**Rejected: HW-097.** A bare MAX485 breakout — the cheap, ubiquitous one. Two
-problems, both structural rather than bad luck:
+**Fitted: a bare MAX485 breakout**, with RO, RE, DE and DI all brought out.
 
-- **DE/RE is brought out**, so the firmware owns bus direction. Assert before
-  transmitting, release after — but "after" means after the last byte has left
-  the shift register, not after `write()` returns. Release early and the request
-  is truncated on the wire while the code sees a clean send. The failure looks
-  exactly like a wiring fault, and it is intermittent.
-- **5 V-only logic**, with no 3.3 V variant of the same board.
+Those four pins are not four of a kind, and the distinction is the whole story:
 
-**Chosen: an auto-flow-control RS485↔TTL module.** VCC/GND/TXD/RXD on the MCU
-side and nothing else; the module senses the TX line and keys the bus itself.
-This buys three things: the truncation bug cannot occur, no GPIO is spent (the
-pin map has none to spare), and the `#if defined(ARDUINO)` I/O layer stays free
-of the branching logic the project's architecture rules forbid there.
+| Pin | Role | Goes to |
+|---|---|---|
+| **RO** — Receiver Out | **data** | D7, via divider |
+| **DI** — Driver In | **data** | D1 |
+| **DE** — Driver Enable (active HIGH) | **control** | D0 |
+| **RE̅** — Receiver Enable (active LOW) | **control** | D0, or GND |
 
-What it does **not** buy: level shifting. It is still a 5 V part, so the divider
-on its TXD → D7 stays.
+RO and DI are the serial pair; an auto-flow module has them too, just
+silkscreened `TXD`/`RXD`. **The only real difference between the two module types
+is whether DE and RE̅ are exposed.** Same transceiver inside either way — an
+auto-flow board simply wires them to a transistor that senses the TX line.
 
-One behaviour to be aware of at bring-up: some auto-flow modules present the
-transmitted bytes back on their own RX. `soil::decode()` resyncs past a leading
-echo via `modbus::findResponse()`, so this is handled rather than fatal — but it
-is worth knowing that it is a *converter* behaviour and not a bus fault.
+So the firmware owns bus direction here, and that is not optional: **DE undriven
+sits low, the driver never turns on, and the request never reaches A/B.** The
+probe hears nothing and says nothing. No baud rate fixes it, because the failure
+is upstream of framing. That was the state of this firmware before
+`PIN_SOIL_DE_RE` existed, and it is exactly what a silent probe looked like.
+
+The one hazard the auto-flow module would have avoided: releasing DE before the
+final stop bit has left the shift register truncates the request on the wire
+while the code sees a clean send. `soil::Port::receiveMode()` guards against it
+with `modbus::characterTimeUs()` — computed from the baud rate, and tested.
+
+Level shifting is unaffected either way. The MAX485 is a 5 V part, so the
+divider on RO → D7 stays.
 
 > Record the exact silkscreen marking of the module in use here once it is in
 > hand, so this section names a specific part rather than a class of part.
@@ -249,6 +261,13 @@ Settings are fixed: **4800 baud, 8 data bits, no parity, 1 stop bit (8N1)**,
 default slave address `0x01`. Note this is 4800, not the 9600 from your earlier
 board — a common cause of "no response."
 
+> **[Correction, added after bench testing]** The baud rate above is what the
+> manual says, and it is wrong for the unit in hand: the probe answers only at
+> **9600**. Everything else in this section — the register map, the request
+> frame, 8N1, address `0x01` — is unchanged, though the register map is itself
+> now in doubt (see ROADMAP S1). The rest of this section is preserved as
+> originally written.
+
 You read the values as Modbus holding registers with function code `0x03`. The
 request in the vendor code is:
 
@@ -325,8 +344,9 @@ measurement.
 | CRC unchecked in vendor code | Mandatory verification; corrupt frames yield no reading |
 | pH range only 3–9 | `Reading::phInRange`; out-of-range pH is omitted from telemetry |
 | Salinity register "reference only" | Derived from EC instead |
-| 4800 baud, not 9600 | `soil::kBaud`, called out in `config.h` and `main.cpp` |
-| Auto-direction converter (HW-097 rejected) | No DE/RE pin and no GPIO spent; `SoilProbePort.h` records the decision |
-| Converters may echo the request | `modbus::findResponse` resyncs `soil::decode()` past a leading echo |
+| 9600 baud, despite a manual saying 4800 | `soil::kBaud`, confirmed on hardware |
+| Bare MAX485, DE/RE brought out | `PIN_SOIL_DE_RE` and `soil::Port::transmitMode()`/`receiveMode()` |
+| Releasing DE early truncates the request | `modbus::characterTimeUs()`, computed and tested, not a magic delay |
+| RE grounded leaves the receiver on | `modbus::findResponse` resyncs `soil::decode()` past our own echo |
 | 5-minute settling | `STABILISATION_MS`, flagged not discarded |
 | ~1 s response | `SOIL_TIMEOUT_MS` |

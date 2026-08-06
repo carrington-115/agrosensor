@@ -5,7 +5,8 @@
 Vendor: Sensor Embedded (via IndiaMART). Sold as a "pH Sensor PCB".
 
 **Interface:** TTL UART, 9600 baud, 8N1, 5V supply.
-Note the contrast with the [soil probe](npk-7in1-probe.md), which runs at **4800**.
+The [soil probe](npk-7in1-probe.md) also runs at **9600** — its manual says 4800,
+but the device in hand answers only at 9600.
 
 ---
 

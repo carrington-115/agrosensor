@@ -64,11 +64,19 @@
 static SoftwareSerial waterSerial;
 static SoftwareSerial soilSerial;
 
-static soil::Port soilPort(soilSerial, soil::kDefaultAddress);
+// The soil probe's MAX485 needs its bus direction driven. Undefine
+// PIN_SOIL_DE_RE in config.h for an auto-flow module and this collapses to the
+// previous behaviour.
+#if defined(PIN_SOIL_DE_RE)
+static soil::Port soilPort(soilSerial, soil::kDefaultAddress, PIN_SOIL_DE_RE, soil::kBaud);
+#else
+static soil::Port soilPort(soilSerial, soil::kDefaultAddress, soil::kNoDeRePin, soil::kBaud);
+#endif
 
-// CSV column order is a GUESS until Phase B confirms it. Left at defaults with
-// expectedCount == 0 so exploration is not blocked by a count check. Once the
-// real format is known, set it here — or delete it, if the board emits labels.
+// Unused in practice: this board emits LABELLED lines
+// ("PH:37.61, W: 0, L: 108, T:  28,"), confirmed on hardware, and the labelled
+// path is order-independent. Kept only so a board revision that emits bare CSV
+// still has somewhere to declare its column order.
 static ph4in1::CsvLayout waterLayout;
 static ph4in1::Port waterPort(waterSerial, waterLayout);
 
@@ -163,7 +171,9 @@ static void logWater(const ph4in1::Reading& r) {
     }
     Serial.printf("[water] raw=\"%s\" fields=%u\n", waterPort.lastLine(), r.fieldCount);
     if (r.hasPh) {
-        Serial.printf("[water] pH=%.2f%s\n", r.ph, r.phPlausible ? "" : " (IMPLAUSIBLE)");
+        // Raw, not pH — the board reads ~37.6 in air. Logged as-is so the
+        // uncalibrated figure is visible rather than looking like a bad pH.
+        Serial.printf("[water] pH(raw)=%.2f%s\n", r.ph, r.phRawSane ? "" : " (NOT A NUMBER)");
     }
     if (r.hasTemperature) {
         Serial.printf("[water] temp=%.1fC\n", r.temperatureC);
@@ -266,19 +276,35 @@ static telemetry::Snapshot buildSnapshot(const soil::Reading& s, bool haveW,
             snap.waterTemperature = w.temperatureC;
             snap.hasWaterTemperature = true;
         }
-        if (w.hasPh && w.phPlausible) {
+        // Water pH: calibrate FIRST, then judge whether the result is a pH.
+        //
+        // The order matters and used to be wrong. The board emits a raw figure
+        // (~37.6 in air, confirmed on hardware), and the old code tested that
+        // raw value against 0-14 before calibrating — so it failed every time
+        // and phWater was never published at all. Mapping raw onto the real
+        // scale is exactly what calib::apply() is for; the range check only
+        // means anything on its output.
+        if (w.hasPh && w.phRawSane) {
             float ph = calib::apply(calibration.ph, w.ph);
 
             // Nernst compensation, but only if the board is not already doing
-            // it — double-compensating is worse than not compensating. Which it
-            // does is a Phase B question; see PH4IN1_SELF_COMPENSATES.
+            // it — double-compensating is worse than not compensating. The
+            // board emitting an uncalibrated raw value is good evidence it is
+            // not; see PH4IN1_SELF_COMPENSATES.
 #if !PH4IN1_SELF_COMPENSATES
             if (w.hasTemperature) {
                 ph = calib::compensate(ph, w.temperatureC);
             }
 #endif
-            snap.waterPh = ph;
-            snap.hasWaterPh = true;
+
+            // An uncalibrated node has an identity fit, so `ph` is still the
+            // raw number and this correctly omits the field. Once a two-point
+            // calibration is loaded the same path starts publishing — which is
+            // the whole point of doing the check here rather than upstream.
+            if (ph >= ph4in1::kPhMin && ph <= ph4in1::kPhMax) {
+                snap.waterPh = ph;
+                snap.hasWaterPh = true;
+            }
         }
         if (w.hasLight) {
             snap.light = w.light;
@@ -467,15 +493,16 @@ void setup() {
     delay(200); // let the USB serial settle before the banner
     Serial.println();
     Serial.println(F("AgroSensor " AGRO_FIRMWARE_VERSION " (" AGRO_SENSOR_ID ")"));
-    Serial.println(F("NodeMCU ESP-12E | 4-in-1 water board @9600 | soil probe @4800 Modbus"));
+    Serial.println(F("NodeMCU ESP-12E | 4-in-1 water board @9600 | soil probe @9600 Modbus"));
 
     pinMode(PIN_WATER_LEVEL_POWER, OUTPUT);
     waterLevelPower(false);
 
-    // Note the differing baud rates. Getting these the wrong way round is the
-    // single most common cause of a silent sensor.
+    // Both sensors run at 9600 — the soil probe's rate was confirmed on
+    // hardware and differs from its manual, which says 4800.
     waterSerial.begin(ph4in1::kBaud, SWSERIAL_8N1, PIN_PH4IN1_RX, PIN_PH4IN1_TX);
     soilSerial.begin(soil::kBaud, SWSERIAL_8N1, PIN_SOIL_RX, PIN_SOIL_TX);
+    soilPort.begin(); // drives DE/RE low — receive — before anything transmits
     listenTo(waterSerial);
 
     // Spool before WiFi: a node that cannot associate still has readings to

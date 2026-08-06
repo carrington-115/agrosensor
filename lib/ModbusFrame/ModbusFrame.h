@@ -131,6 +131,18 @@ void floatToRegisters(float value, uint16_t* outHigh, uint16_t* outLow);
 /// Inverse of floatToRegisters, same word-order caveat.
 float registersToFloat(uint16_t high, uint16_t low);
 
+/// Microseconds one 8N1 character occupies on the wire at `baud`.
+///
+/// 10 bit-times: 1 start + 8 data + 1 stop. Needed by the RS485 direction
+/// guard — a driver released before the final stop bit has left the shift
+/// register truncates the request on the wire while the calling code sees a
+/// perfectly clean send. That failure is intermittent and looks exactly like a
+/// wiring fault, so the delay is computed rather than guessed.
+///
+/// Returns a large fallback for baud == 0 rather than dividing by zero: too
+/// long a guard costs latency, too short corrupts every frame.
+uint32_t characterTimeUs(uint32_t baud);
+
 /// Returned by findResponse when the buffer holds no valid response.
 constexpr size_t kNotFound = static_cast<size_t>(-1);
 

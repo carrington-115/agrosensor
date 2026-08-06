@@ -2,9 +2,14 @@
 //
 // SoilProbe — 7-in-1 RS485 soil probe (Modbus RTU slave).
 //
-// Bus settings are fixed by the device: 4800 baud, 8N1, default slave address
-// 0x01. Note 4800 — NOT the 9600 used by the 4-in-1 water board. Mismatched
-// baud is the most common cause of "the probe doesn't respond".
+// Bus settings: 9600 baud, 8N1, default slave address 0x01 — CONFIRMED ON
+// HARDWARE, against a manual that says 4800.
+//
+// The vendor documentation for this probe specifies 4800, and the firmware
+// believed it until a bench sweep found the device answers only at 9600. Both
+// rates are in circulation for these probes; the manual describes a different
+// firmware revision. If a future probe is silent, sweep the baud before
+// suspecting anything else.
 //
 // Register map (function 0x03, read 7 registers from 0x0000):
 //
@@ -39,8 +44,9 @@
 
 namespace soil {
 
-/// Fixed bus parameters for this device.
-constexpr uint32_t kBaud = 4800;
+/// Fixed bus parameters for this device. 9600 confirmed on hardware — see the
+/// file header; the vendor manual's 4800 does not match the unit in hand.
+constexpr uint32_t kBaud = 9600;
 constexpr uint8_t kDefaultAddress = 0x01;
 
 /// First register and how many we read in one transaction.
